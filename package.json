@@ -1,7 +1,7 @@
 {
   "name": "iplstudio",
   "version": "1.0.0",
-  "description": "IPL Studio \u2014 real-time multiplayer IPL 2027 mega auction: 333 players, real bid slabs, trades, match sheets and final rankings.",
+  "description": "IPL Studio — real-time multiplayer IPL 2027 mega auction with friends.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "express": "^4.21.2",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.1",
+    "pg": "^8.13.1"
   }
 }

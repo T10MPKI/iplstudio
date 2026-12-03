@@ -1,6 +1,6 @@
-/* IPL Studio — presentation layer.
-   Game logic, sockets and every auction rule live in /app.js and server.js.
-   This file only drives the storefront-style home page and navigation. */
+/* iplstudio — presentation layer.
+   Every auction rule, socket event and game screen lives in server.js and app.js.
+   This file only runs the home page, the menu drawer and a few shortcuts. */
 (function () {
   'use strict';
 
@@ -22,19 +22,33 @@
   ];
   const ROLE_NAME = { BAT: 'Batter', BOWL: 'Bowler', AR: 'All-rounder', WK: 'Wicketkeeper' };
 
-  /* ---------- Home visibility: shown only before a room is joined ---------- */
+  /* ---------- Home state: storefront shows only before a room is joined ---------- */
   const viewAuth = byId('viewAuth');
   const viewLanding = byId('viewLanding');
+  let wasSignedIn = null;
   function syncHome() {
-    const onHome = !viewAuth.classList.contains('hidden') || !viewLanding.classList.contains('hidden');
-    document.body.classList.toggle('on-home', onHome);
-    document.body.classList.toggle('signed-in', viewAuth.classList.contains('hidden'));
+    const authOpen = !viewAuth.classList.contains('hidden');
+    const landingOpen = !viewLanding.classList.contains('hidden');
+    document.body.classList.toggle('on-home', authOpen || landingOpen);
+    document.body.classList.toggle('signed-in', !authOpen);
+    // Signing in hides the hero above the fold; start the signed-in home from the top.
+    if (wasSignedIn === false && !authOpen) window.scrollTo({ top: 0, behavior: 'instant' });
+    wasSignedIn = !authOpen;
   }
   const obs = new MutationObserver(syncHome);
   [viewAuth, viewLanding].forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ['class'] }));
   syncHome();
 
-  /* ---------- Nav: hairline rule once scrolled ---------- */
+  // "#seat" links go to whichever seat is showing: the sign-in form or the host/join panels.
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href="#seat"]');
+    if (!a) return;
+    e.preventDefault();
+    const target = viewAuth.classList.contains('hidden') ? byId('seat-in') : byId('seat');
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  /* ---------- Nav rule once scrolled ---------- */
   const topbar = byId('topbar');
   const onScroll = () => topbar.classList.toggle('scrolled', window.scrollY > 8);
   window.addEventListener('scroll', onScroll, { passive: true });
@@ -57,24 +71,31 @@
   scrim.addEventListener('click', () => setDrawer(false));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drawer.classList.contains('open')) setDrawer(false); });
   drawer.querySelectorAll('a.drawer-link').forEach((a) => a.addEventListener('click', () => setDrawer(false)));
-  // app.js binds btnRules; close the drawer as the modal opens.
-  byId('btnRules').addEventListener('click', () => setDrawer(false));
-  document.querySelectorAll('[data-sign-out]').forEach((b) =>
-    b.addEventListener('click', () => { setDrawer(false); byId('btnSignOut').click(); })
-  );
-  document.querySelectorAll('[data-open-register]').forEach((b) =>
-    b.addEventListener('click', () => { setDrawer(false); byId('btnRegister').click(); })
-  );
+
+  /* ---------- Shortcuts wired to app.js controls ---------- */
+  const wire = (sel, fn) => document.querySelectorAll(sel).forEach((b) => b.addEventListener('click', () => { setDrawer(false); fn(); }));
+  wire('[data-open-rules]', () => window.openRulesModal?.());
+  wire('[data-open-register]', () => byId('btnRegister').click());
+  wire('[data-open-terms]', () => window.openTermsModal?.(false));
+  wire('[data-sign-out]', () => byId('btnSignOut').click());
 
   /* ---------- Featured franchises ---------- */
   const grid = byId('collectionGrid');
-  grid.innerHTML = FRANCHISES.map((f) => `
-    <a href="#seat" class="collection-tile" style="--c:${f.color};--t:${f.text}">
-      <span class="ct-code">${f.id}</span>
-      <span class="ct-meta"><span class="ct-name">${esc(f.name)}</span><span class="ct-city">${esc(f.city)}</span></span>
-    </a>`).join('');
+  function renderFranchises(players) {
+    const retained = {};
+    players.forEach((p) => { if (p.retainedBy) retained[p.retainedBy] = (retained[p.retainedBy] || 0) + 1; });
+    grid.innerHTML = FRANCHISES.map((f) => `
+      <a href="#seat" class="collection-tile" style="--c:${f.color};--t:${f.text}">
+        <span class="ct-code">${f.id}</span>
+        <span class="ct-meta">
+          <span class="ct-name">${esc(f.name)}</span>
+          <span class="ct-city">${esc(f.city)}${retained[f.id] ? ` · ${retained[f.id]} ex-players in the pool` : ''}</span>
+        </span>
+      </a>`).join('');
+  }
+  renderFranchises([]);
 
-  /* ---------- Register carousel (players as "products") ---------- */
+  /* ---------- Player carousel ---------- */
   const carousel = byId('registerCarousel');
   const bar = byId('carouselBar');
   function updateBar() {
@@ -94,25 +115,26 @@
 
   function badgeFor(p) {
     if (p.set === 1) return '<span class="tile-badge">Marquee</span>';
-    if (p.retainedBy) return `<span class="tile-badge tile-badge-light">Ex-${esc(p.retainedBy)}</span>`;
     if (p.form === 'HOT') return '<span class="tile-badge">In form</span>';
+    if (p.retainedBy) return `<span class="tile-badge tile-badge-light">Ex-${esc(p.retainedBy)}</span>`;
     return '';
   }
 
   fetch('/api/players')
     .then((r) => r.json())
     .then((data) => {
-      const players = (data.players || []).slice().sort((a, b) => b.ovr - a.ovr).slice(0, 18);
-      carousel.innerHTML = players.map((p) => {
+      const all = data.players || [];
+      renderFranchises(all);
+      const top = all.slice().sort((a, b) => b.ovr - a.ovr).slice(0, 18);
+      carousel.innerHTML = top.map((p) => {
         const initials = p.name.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();
         const team = FRANCHISES.find((f) => f.id === p.retainedBy);
-        const tint = team ? team.color : '#9a9a9a';
         return `
           <button type="button" class="product" data-name="${esc(p.name)}">
-            <span class="product-img" style="--tint:${tint}">
+            <span class="product-img" style="--tint:${team ? team.color : '#9a9a9a'}">
               ${badgeFor(p)}
-              <span class="product-initials">${initials}</span>
-              <span class="product-role">${ROLE_NAME[p.role] || p.role}${p.overseas ? ' · Overseas' : ''}</span>
+              <span class="product-initials">${esc(initials)}</span>
+              <span class="product-role">${ROLE_NAME[p.role] || esc(p.role)}${p.overseas ? ' · Overseas' : ''}</span>
             </span>
             <span class="product-row">
               <span class="product-name">${esc(p.name)}</span>
@@ -122,11 +144,15 @@
           </button>`;
       }).join('');
       carousel.querySelectorAll('.product').forEach((el) =>
-        el.addEventListener('click', () => {
-          if (typeof window.openPlayerDetail === 'function') window.openPlayerDetail(el.dataset.name);
-        })
+        el.addEventListener('click', () => window.openPlayerDetail?.(el.dataset.name))
       );
       requestAnimationFrame(updateBar);
     })
     .catch(() => { carousel.innerHTML = '<p class="muted">Couldn&rsquo;t load the register right now.</p>'; });
+
+  /* ---------- Seamless marquees: duplicate the track once ---------- */
+  ['announceTrack', 'bandTrack'].forEach((id) => {
+    const t = byId(id);
+    if (t) t.innerHTML += t.innerHTML;
+  });
 })();
