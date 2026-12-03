@@ -1,0 +1,2822 @@
+const express = require('express');
+const http = require('http');
+const path = require('path');
+const crypto = require('crypto');
+const fs = require('fs');
+const { Server } = require('socket.io');
+const { PLAYERS, SET_NAMES } = require('./data/players');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*' },
+  pingTimeout: 10000,
+  pingInterval: 5000
+});
+
+const PORT = process.env.PORT || 3000;
+const MIN_BASE_PRICE_LAKHS = 30;
+const DISCONNECT_GRACE_MS = 60000;
+const TRANSITION_DELAY_MS = 2500;
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+// =========================================================
+// USER AUTHENTICATION (EMAIL + PASSWORD & GOOGLE SIGN-IN)
+// =========================================================
+const AUTH_SECRET = process.env.AUTH_SECRET || 'ipl-mega-auction-secret-2026';
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const USERS_FILE = path.join(__dirname, 'data', 'users.json');
+
+const usersByEmail = new Map();
+const usersById = new Map();
+
+function loadUsers() {
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const arr = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+      arr.forEach(u => {
+        usersByEmail.set(u.email, u);
+        usersById.set(u.id, u);
+      });
+    }
+  } catch {}
+}
+function saveUsers() {
+  try {
+    fs.writeFileSync(USERS_FILE, JSON.stringify(Array.from(usersById.values()), null, 2));
+  } catch {}
+}
+loadUsers();
+
+function signToken(payload) {
+  const data = Buffer.from(JSON.stringify({ ...payload, iat: Date.now() })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [data, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(data).digest('base64url');
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function publicUser(u) {
+  return { id: u.id, name: u.name, email: u.email, provider: u.provider, picture: u.picture || null };
+}
+
+app.get('/api/auth/config', (req, res) => {
+  res.json({ googleClientId: GOOGLE_CLIENT_ID });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const hdr = String(req.headers.authorization || '');
+  const token = hdr.startsWith('Bearer ') ? hdr.slice(7).trim() : '';
+  const payload = verifyToken(token);
+  if (!payload || !payload.id) return res.status(401).json({ ok: false, error: 'Not authenticated' });
+  const u = usersById.get(payload.id) || {
+    id: payload.id, name: payload.name, email: payload.email, provider: payload.provider || 'email', picture: payload.picture || null
+  };
+  res.json({ ok: true, user: publicUser(u) });
+});
+
+app.post('/api/auth/signup', (req, res) => {
+  const name = cleanName(req.body?.name, '');
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '').trim();
+
+  if (!name) return res.status(400).json({ ok: false, error: 'Please enter your name.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+  if (password.length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+  if (usersByEmail.has(email)) return res.status(409).json({ ok: false, error: 'An account with this email already exists. Please sign in.' });
+
+  const user = {
+    id: 'usr_' + crypto.randomBytes(8).toString('hex'),
+    name,
+    email,
+    provider: 'email',
+    passwordHash: hashPassword(password),
+    picture: null
+  };
+  usersByEmail.set(email, user);
+  usersById.set(user.id, user);
+  saveUsers();
+
+  const token = signToken(publicUser(user));
+  res.json({ ok: true, token, user: publicUser(user) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '').trim();
+  const user = usersByEmail.get(email);
+  if (!user) return res.status(401).json({ ok: false, error: 'No account found with this email.' });
+  if (user.provider === 'google' && !user.passwordHash) {
+    return res.status(400).json({ ok: false, error: 'This email uses Google Sign-In. Please click Continue with Google.' });
+  }
+  if (!verifyPassword(password, user.passwordHash)) {
+    return res.status(401).json({ ok: false, error: 'Incorrect password. Please try again.' });
+  }
+  const token = signToken(publicUser(user));
+  res.json({ ok: true, token, user: publicUser(user) });
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  const credential = String(req.body?.credential || '').trim();
+  if (!credential) return res.status(400).json({ ok: false, error: 'Missing Google credential.' });
+  if (!GOOGLE_CLIENT_ID) return res.status(503).json({ ok: false, error: 'Google Sign-In is not configured on this server yet.' });
+
+  try {
+    const r = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    if (!r.ok) return res.status(401).json({ ok: false, error: 'Invalid Google token.' });
+    const info = await r.json();
+    if (info.aud !== GOOGLE_CLIENT_ID) return res.status(401).json({ ok: false, error: 'Google token audience mismatch.' });
+
+    const email = String(info.email || '').toLowerCase();
+    let user = usersByEmail.get(email);
+    if (!user) {
+      user = {
+        id: 'g_' + info.sub,
+        name: cleanName(info.name || email.split('@')[0], 'Manager'),
+        email,
+        provider: 'google',
+        picture: info.picture || null
+      };
+      usersByEmail.set(email, user);
+      usersById.set(user.id, user);
+      saveUsers();
+    } else if (info.picture && !user.picture) {
+      user.picture = info.picture;
+      saveUsers();
+    }
+    const token = signToken(publicUser(user));
+    res.json({ ok: true, token, user: publicUser(user) });
+  } catch {
+    res.status(500).json({ ok: false, error: 'Failed to verify Google Sign-In.' });
+  }
+});
+
+
+// Health check for Render
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', rooms: rooms.size, players: PLAYERS.length });
+});
+
+// REST API: Full 333-player register
+app.get('/api/players', (req, res) => {
+  res.json({ total: PLAYERS.length, setNames: SET_NAMES, players: PLAYERS });
+});
+
+// REST API: Live Wikipedia bio & portrait photo proxy with in-memory cache
+const bioCache = new Map();
+app.get('/api/player-bio', async (req, res) => {
+  const name = String(req.query.name || '').trim().slice(0, 80);
+  if (!name) return res.status(400).json({ error: 'Missing name' });
+  if (bioCache.has(name)) return res.json(bioCache.get(name));
+
+  try {
+    const fetchSummary = async (title) => {
+      const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4500);
+      try {
+        const r = await fetch(url, {
+          headers: { 'User-Agent': 'IPLMegaAuctionPro/3.0' },
+          signal: ctrl.signal
+        });
+        if (!r.ok) return null;
+        const d = await r.json();
+        if (d.type === 'disambiguation') return null;
+        return d;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+
+    let data = await fetchSummary(`${name} (cricketer)`);
+    if (!data) data = await fetchSummary(name);
+    if (!data) {
+      const sUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(name + ' cricketer')}&limit=1&format=json`;
+      const sr = await fetch(sUrl, { headers: { 'User-Agent': 'IPLMegaAuctionPro/3.0' } });
+      if (sr.ok) {
+        const sd = await sr.json();
+        if (sd[1] && sd[1][0]) data = await fetchSummary(sd[1][0]);
+      }
+    }
+
+    const result = {
+      name,
+      extract: data?.extract || 'Registered IPL Mega Auction cricketer.',
+      thumbnail: data?.thumbnail?.source || null,
+      wikiUrl: data?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(name + ' cricketer')}`,
+      cricinfoUrl: `https://www.google.com/search?q=${encodeURIComponent(name + ' ESPNcricinfo IPL stats')}`,
+      iplUrl: `https://www.iplt20.com/search?q=${encodeURIComponent(name)}`
+    };
+    if (bioCache.size > 500) bioCache.clear();
+    bioCache.set(name, result);
+    res.json(result);
+  } catch {
+    res.json({
+      name,
+      extract: 'Live web profile temporarily unavailable. Use ESPNcricinfo or IPLT20 links below.',
+      thumbnail: null,
+      wikiUrl: `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(name + ' cricketer')}`,
+      cricinfoUrl: `https://www.google.com/search?q=${encodeURIComponent(name + ' ESPNcricinfo IPL stats')}`,
+      iplUrl: `https://www.iplt20.com/search?q=${encodeURIComponent(name)}`
+    });
+  }
+});
+
+
+// REST API: Live Cricbuzz + ESPNcricinfo + Wikipedia Career Stats Engine (v5.16)
+const fullStatsCache = new Map();
+const STATS_TTL_MS = 12 * 60 * 60 * 1000;
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+async function fetchTextWithTimeout(url, headers = {}, timeoutMs = 5500) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', ...headers },
+      signal: ctrl.signal
+    });
+    if (!r.ok) return null;
+    return await r.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 5500) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json', 'Accept-Language': 'en-US,en;q=0.9', ...headers },
+      signal: ctrl.signal
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function stripHtmlTags(s) {
+  return String(s || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normFormatKey(fmt) {
+  const f = String(fmt || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (f === 'IPL' || f.includes('INDIANPREMIER')) return 'IPL';
+  if (f === 'T20I' || f === 'T20IS' || f === 'T20INTL') return 'T20I';
+  if (f === 'T20' || f === 'T20S') return 'T20';
+  if (f === 'ODI' || f === 'ODIS') return 'ODI';
+  if (f === 'TEST' || f === 'TESTS') return 'Test';
+  if (f === 'FC' || f === 'FIRSTCLASS') return 'FC';
+  if (f === 'LISTA') return 'List A';
+  return String(fmt || '').trim();
+}
+
+function buildQuickSummary(battingRows, bowlingRows) {
+  const map = {};
+  const ensure = (k) => {
+    if (!map[k]) {
+      map[k] = {
+        format: k, matches: '—', innings: '—', runs: '—', hs: '—',
+        avg: '—', sr: '—', fifties: '—', hundreds: '—', fours: '—', sixes: '—',
+        wkts: '—', econ: '—', bowlAvg: '—', bbi: '—', fiveW: '—'
+      };
+    }
+    return map[k];
+  };
+  (battingRows || []).forEach(r => {
+    const k = normFormatKey(r.format);
+    if (!k) return;
+    const o = ensure(k);
+    if (r.matches && r.matches !== '—') o.matches = r.matches;
+    if (r.innings && r.innings !== '—') o.innings = r.innings;
+    if (r.runs && r.runs !== '—') o.runs = r.runs;
+    if (r.hs && r.hs !== '—') o.hs = r.hs;
+    if (r.avg && r.avg !== '—') o.avg = r.avg;
+    if (r.sr && r.sr !== '—') o.sr = r.sr;
+    if (r.fifties && r.fifties !== '—') o.fifties = r.fifties;
+    if (r.hundreds && r.hundreds !== '—') o.hundreds = r.hundreds;
+    if (r.fours && r.fours !== '—') o.fours = r.fours;
+    if (r.sixes && r.sixes !== '—') o.sixes = r.sixes;
+  });
+  (bowlingRows || []).forEach(r => {
+    const k = normFormatKey(r.format);
+    if (!k) return;
+    const o = ensure(k);
+    if (o.matches === '—' && r.matches && r.matches !== '—') o.matches = r.matches;
+    if (r.wickets && r.wickets !== '—') o.wkts = r.wickets;
+    if (r.econ && r.econ !== '—') o.econ = r.econ;
+    if (r.avg && r.avg !== '—') o.bowlAvg = r.avg;
+    if (r.bbi && r.bbi !== '—') o.bbi = r.bbi;
+    if (r.fiveW && r.fiveW !== '—') o.fiveW = r.fiveW;
+  });
+  return {
+    ipl: map['IPL'] || null,
+    t20i: map['T20I'] || null,
+    t20: map['T20'] || null,
+    odi: map['ODI'] || null,
+    test: map['Test'] || null
+  };
+}
+
+// --- SOURCE 1: CRICBUZZ LIVE PROFILE SCRAPER ---
+async function findCricbuzzProfileUrl(name) {
+  const q = encodeURIComponent(`site:cricbuzz.com/profiles ${name}`);
+  const html = await fetchTextWithTimeout(`https://html.duckduckgo.com/html/?q=${q}`, {}, 5000);
+  if (!html) return null;
+  const decoded = html.replace(/%2F/gi, '/').replace(/%3A/gi, ':');
+  const m = decoded.match(/https?:\/\/(?:www\.)?cricbuzz\.com\/profiles\/(\d+)\/([a-z0-9-]+)/i);
+  if (m) return `https://www.cricbuzz.com/profiles/${m[1]}/${m[2]}`;
+  const m2 = decoded.match(/https?:\/\/(?:www\.)?cricbuzz\.com\/profiles\/(\d+)/i);
+  if (m2) return `https://www.cricbuzz.com/profiles/${m2[1]}`;
+  return null;
+}
+
+function parseCricbuzzTables(html) {
+  const batting = [];
+  const bowling = [];
+  const tableMatches = html.match(/<table[\s\S]*?<\/table>/gi) || [];
+
+  for (const tbl of tableMatches) {
+    const rows = tbl.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+    if (rows.length < 2) continue;
+
+    const headerCells = (rows[0].match(/<t[hd][^>]*>[\s\S]*?<\/t[hd]>/gi) || []).map(stripHtmlTags);
+    const hdrUpper = headerCells.map(h => h.toUpperCase());
+
+    const isBatting = hdrUpper.includes('RUNS') && (hdrUpper.includes('HS') || hdrUpper.includes('BF') || hdrUpper.includes('100') || hdrUpper.includes('50'));
+    const isBowling = hdrUpper.includes('WKTS') && (hdrUpper.includes('ECON') || hdrUpper.includes('BBI') || hdrUpper.includes('BBM'));
+    if (!isBatting && !isBowling) continue;
+
+    const idxOf = (...keys) => {
+      for (const k of keys) {
+        const i = hdrUpper.indexOf(k);
+        if (i !== -1) return i;
+      }
+      return -1;
+    };
+
+    for (let r = 1; r < rows.length; r++) {
+      const cells = (rows[r].match(/<t[hd][^>]*>[\s\S]*?<\/t[hd]>/gi) || []).map(stripHtmlTags);
+      if (cells.length < 4) continue;
+      const fmt = normFormatKey(cells[0]);
+      if (!['Test', 'ODI', 'T20I', 'IPL', 'T20'].includes(fmt)) continue;
+
+      if (isBatting) {
+        const get = (...keys) => { const i = idxOf(...keys); return (i !== -1 && cells[i]) ? cells[i] : '—'; };
+        batting.push({
+          format: fmt,
+          matches: get('M', 'MAT', 'MATCHES'),
+          innings: get('INN', 'INNS'),
+          runs: get('RUNS'),
+          hs: get('HS'),
+          avg: get('AVG'),
+          sr: get('SR'),
+          hundreds: get('100', '100S'),
+          fifties: get('50', '50S'),
+          fours: get('4S'),
+          sixes: get('6S')
+        });
+      } else if (isBowling) {
+        const get = (...keys) => { const i = idxOf(...keys); return (i !== -1 && cells[i]) ? cells[i] : '—'; };
+        bowling.push({
+          format: fmt,
+          matches: get('M', 'MAT', 'MATCHES'),
+          innings: get('INN', 'INNS'),
+          balls: get('B', 'BALLS'),
+          runs: get('RUNS'),
+          wickets: get('WKTS'),
+          bbi: get('BBI'),
+          econ: get('ECON'),
+          avg: get('AVG'),
+          sr: get('SR'),
+          fiveW: get('5W', '5I')
+        });
+      }
+    }
+  }
+  return { batting, bowling };
+}
+
+async function fetchCricbuzzStats(name) {
+  const profileUrl = await findCricbuzzProfileUrl(name);
+  if (!profileUrl) return null;
+  const html = await fetchTextWithTimeout(profileUrl, { Referer: 'https://www.cricbuzz.com/' }, 6000);
+  if (!html) return null;
+
+  const { batting, bowling } = parseCricbuzzTables(html);
+  if (batting.length === 0 && bowling.length === 0) return null;
+
+  const imgMatch = html.match(/https:\/\/static\.cricbuzz\.com\/a\/img\/v1\/[^\s"']+\.jpg/i);
+  return {
+    source: 'Cricbuzz',
+    profileUrl,
+    thumbnail: imgMatch ? imgMatch[0] : null,
+    batting,
+    bowling,
+    quick: buildQuickSummary(batting, bowling)
+  };
+}
+
+// --- SOURCE 2: ESPNCRICINFO LIVE STATS ENGINE ---
+const ESPN_CLASS_MAP = { 1: 'Test', 2: 'ODI', 3: 'T20I', 4: 'FC', 5: 'List A', 6: 'T20' };
+
+async function findEspnPlayerId(name, wikiTitle) {
+  if (wikiTitle) {
+    try {
+      const pp = await fetchJsonWithTimeout(
+        `https://en.wikipedia.org/w/api.php?action=query&prop=pageprops&ppprop=wikibase_item&format=json&formatversion=2&titles=${encodeURIComponent(wikiTitle)}`,
+        { 'User-Agent': 'IPLMegaAuctionPro/5.16' },
+        4000
+      );
+      const qid = pp?.query?.pages?.[0]?.pageprops?.wikibase_item;
+      if (qid) {
+        const wd = await fetchJsonWithTimeout(
+          `https://www.wikidata.org/wiki/Special:EntityData/${qid}.json`,
+          { 'User-Agent': 'IPLMegaAuctionPro/5.16' },
+          4000
+        );
+        const espnId = wd?.entities?.[qid]?.claims?.P2697?.[0]?.mainsnak?.datavalue?.value;
+        if (espnId && /^\d+$/.test(String(espnId))) return String(espnId);
+      }
+    } catch {}
+  }
+
+  const q = encodeURIComponent(`site:espncricinfo.com/cricketers ${name}`);
+  const html = await fetchTextWithTimeout(`https://html.duckduckgo.com/html/?q=${q}`, {}, 4500);
+  if (html) {
+    const decoded = html.replace(/%2F/gi, '/').replace(/%3A/gi, ':');
+    const m = decoded.match(/espncricinfo\.com\/cricketers\/[a-z0-9-]+-(\d{4,8})/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function parseEspnCareerStats(data, playerId) {
+  const statsArr = data?.content?.careerAverages?.stats || data?.careerAverages?.stats || [];
+  if (!Array.isArray(statsArr) || statsArr.length === 0) return null;
+
+  const batting = [];
+  const bowling = [];
+
+  for (const s of statsArr) {
+    const fmt = ESPN_CLASS_MAP[s.cl] || normFormatKey(s.format || s.className);
+    if (!fmt) continue;
+    const type = String(s.type || '').toUpperCase();
+    const v = (x) => (x === null || x === undefined || x === '') ? '—' : String(x);
+
+    if (type === 'BATTING') {
+      batting.push({
+        format: fmt,
+        matches: v(s.mt),
+        innings: v(s.in),
+        runs: v(s.rn),
+        hs: v(s.hs),
+        avg: v(s.avg),
+        sr: v(s.sr),
+        hundreds: v(s.hn),
+        fifties: v(s.ft),
+        fours: v(s.fo),
+        sixes: v(s.si)
+      });
+    } else if (type === 'BOWLING') {
+      bowling.push({
+        format: fmt,
+        matches: v(s.mt),
+        innings: v(s.in),
+        balls: v(s.bl),
+        runs: v(s.rn),
+        wickets: v(s.wk),
+        bbi: v(s.bbi),
+        econ: v(s.bwe),
+        avg: v(s.bwa),
+        sr: v(s.bwsr),
+        fiveW: v(s.fwk)
+      });
+    }
+  }
+
+  if (batting.length === 0 && bowling.length === 0) return null;
+  const imgObj = data?.player?.headshotImage || data?.player?.image;
+  const thumb = imgObj?.url ? `https://img1.hscicdn.com/image/upload/f_auto,t_ds_square_w_320${imgObj.url}` : null;
+  const slug = data?.player?.slug || 'player';
+
+  return {
+    source: 'ESPNcricinfo',
+    profileUrl: `https://www.espncricinfo.com/cricketers/${slug}-${playerId}`,
+    thumbnail: thumb,
+    batting,
+    bowling,
+    quick: buildQuickSummary(batting, bowling)
+  };
+}
+
+async function fetchEspnCricinfoStats(name, wikiTitle) {
+  const playerId = await findEspnPlayerId(name, wikiTitle);
+  if (!playerId) return null;
+
+  const json = await fetchJsonWithTimeout(
+    `https://hs-consumer-api.espncricinfo.com/v1/pages/player/home?playerId=${playerId}`,
+    { Referer: 'https://www.espncricinfo.com/' },
+    5500
+  );
+  const parsed = parseEspnCareerStats(json, playerId);
+  if (parsed) return parsed;
+
+  const html = await fetchTextWithTimeout(`https://www.espncricinfo.com/cricketers/player-${playerId}`, {}, 5500);
+  if (html) {
+    const m = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
+    if (m) {
+      try {
+        const nextData = JSON.parse(m[1]);
+        const appData = nextData?.props?.appPageProps?.data;
+        const parsed2 = parseEspnCareerStats(appData, playerId);
+        if (parsed2) return parsed2;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+// --- SOURCE 3: WIKIPEDIA INFOBOX FALLBACK ---
+function cleanWikiVal(raw) {
+  if (!raw) return '';
+  let s = String(raw);
+  s = s.replace(/<!--[\s\S]*?-->/g, '');
+  s = s.replace(/<ref[^>]*>[\s\S]*?<\/ref>/gi, '');
+  s = s.replace(/<ref[^>]*\/>/gi, '');
+  s = s.replace(/<br\s*\/?>/gi, ' ');
+  s = s.replace(/\{\{(?:nowrap|small|big|cricinfo|nb)\|([^{}]+)\}\}/gi, '$1');
+  s = s.replace(/\[\[[^|\]]+\|([^\]]+)\]\]/g, '$1');
+  s = s.replace(/\[\[([^\]]+)\]\]/g, '$1');
+  s = s.replace(/\{\{[^{}]*\}\}/g, '');
+  s = s.replace(/'''?/g, '');
+  s = s.replace(/<[^>]+>/g, '');
+  s = s.replace(/&nbsp;/gi, ' ').replace(/&ndash;/gi, '–').replace(/&mdash;/gi, '—');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function parseCricketerInfobox(wikitext) {
+  if (!wikitext) return null;
+  const startMatch = wikitext.match(/\{\{\s*Infobox\s+cricketer/i);
+  if (!startMatch) return null;
+
+  let idx = startMatch.index;
+  let depth = 0;
+  let endIdx = wikitext.length;
+  for (let i = idx; i < wikitext.length - 1; i++) {
+    if (wikitext[i] === '{' && wikitext[i + 1] === '{') { depth++; i++; }
+    else if (wikitext[i] === '}' && wikitext[i + 1] === '}') {
+      depth--; i++;
+      if (depth === 0) { endIdx = i + 1; break; }
+    }
+  }
+  const box = wikitext.slice(idx, endIdx);
+  const fields = {};
+  let curKey = null, curVal = '', dBrace = 0, dBrack = 0;
+  const body = box.replace(/^\{\{\s*Infobox\s+cricketer/i, '').replace(/\}\}$/, '');
+  const flush = () => { if (curKey) fields[curKey.toLowerCase().trim()] = curVal.trim(); };
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i], nxt = body[i + 1];
+    if (ch === '{' && nxt === '{') { dBrace++; curVal += '{{'; i++; continue; }
+    if (ch === '}' && nxt === '}') { dBrace = Math.max(0, dBrace - 1); curVal += '}}'; i++; continue; }
+    if (ch === '[' && nxt === '[') { dBrack++; curVal += '[['; i++; continue; }
+    if (ch === ']' && nxt === ']') { dBrack = Math.max(0, dBrack - 1); curVal += ']]'; i++; continue; }
+    if (ch === '|' && dBrace === 0 && dBrack === 0) {
+      flush();
+      const eq = body.indexOf('=', i + 1);
+      const nextPipe = body.indexOf('|', i + 1);
+      if (eq !== -1 && (nextPipe === -1 || eq < nextPipe)) {
+        curKey = body.slice(i + 1, eq); curVal = ''; i = eq;
+      } else { curKey = null; curVal = ''; }
+      continue;
+    }
+    if (curKey !== null) curVal += ch;
+  }
+  flush();
+
+  const columns = [];
+  for (let c = 1; c <= 4; c++) {
+    const fmt = cleanWikiVal(fields[`column${c}`]);
+    if (!fmt) continue;
+    columns.push({
+      format: normFormatKey(fmt),
+      matches: cleanWikiVal(fields[`matches${c}`]) || '—',
+      runs: cleanWikiVal(fields[`runs${c}`]) || '—',
+      batAvg: cleanWikiVal(fields[`bat avg${c}`]) || '—',
+      hundredsFifties: cleanWikiVal(fields[`100s/50s${c}`]) || '—',
+      topScore: cleanWikiVal(fields[`top score${c}`]) || '—',
+      deliveries: cleanWikiVal(fields[`deliveries${c}`]) || '—',
+      wickets: cleanWikiVal(fields[`wickets${c}`]) || '—',
+      bowlAvg: cleanWikiVal(fields[`bowl avg${c}`]) || '—',
+      fivefor: cleanWikiVal(fields[`fivefor${c}`]) || '—',
+      bestBowling: cleanWikiVal(fields[`best bowling${c}`]) || '—',
+      catchesStumpings: cleanWikiVal(fields[`catches/stumpings${c}`]) || '—'
+    });
+  }
+  return {
+    fullName: cleanWikiVal(fields['fullname'] || fields['name']),
+    batting: cleanWikiVal(fields['batting']),
+    bowling: cleanWikiVal(fields['bowling']),
+    role: cleanWikiVal(fields['role']),
+    country: cleanWikiVal(fields['country']),
+    intlSpan: cleanWikiVal(fields['internationalspan']),
+    sourceDate: cleanWikiVal(fields['date'] || fields['year']),
+    columns
+  };
+}
+
+async function resolveLivePlayerStats(name) {
+  const cached = fullStatsCache.get(name.toLowerCase());
+  if (cached && (Date.now() - cached.fetchedAt) < STATS_TTL_MS) return cached.data;
+
+  const localPlayer = PLAYERS.find(p => p.name.toLowerCase() === name.toLowerCase()) || null;
+
+  const fetchSummary = async (title) => {
+    const d = await fetchJsonWithTimeout(
+      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`,
+      { 'User-Agent': 'IPLMegaAuctionPro/5.16' },
+      4000
+    );
+    return (d && d.type !== 'disambiguation') ? d : null;
+  };
+
+  let summary = await fetchSummary(`${name} (cricketer)`);
+  if (!summary) summary = await fetchSummary(name);
+  if (!summary) {
+    const sd = await fetchJsonWithTimeout(
+      `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(name + ' cricketer')}&limit=1&format=json`,
+      { 'User-Agent': 'IPLMegaAuctionPro/5.16' },
+      3500
+    );
+    if (sd?.[1]?.[0]) summary = await fetchSummary(sd[1][0]);
+  }
+  const resolvedTitle = summary?.title || null;
+
+  const [cbRes, espnRes, wikiRes] = await Promise.allSettled([
+    fetchCricbuzzStats(name),
+    fetchEspnCricinfoStats(name, resolvedTitle),
+    (async () => {
+      if (!resolvedTitle) return null;
+      const wd = await fetchJsonWithTimeout(
+        `https://en.wikipedia.org/w/api.php?action=query&prop=revisions&rvprop=content&rvsection=0&rvslots=main&format=json&formatversion=2&titles=${encodeURIComponent(resolvedTitle)}`,
+        { 'User-Agent': 'IPLMegaAuctionPro/5.16' },
+        4500
+      );
+      const wikitext = wd?.query?.pages?.[0]?.revisions?.[0]?.slots?.main?.content || '';
+      return parseCricketerInfobox(wikitext);
+    })()
+  ]);
+
+  const cbStats = cbRes.status === 'fulfilled' ? cbRes.value : null;
+  const espnStats = espnRes.status === 'fulfilled' ? espnRes.value : null;
+  const wikiInfobox = wikiRes.status === 'fulfilled' ? wikiRes.value : null;
+
+  let liveStats = null;
+  if (cbStats && espnStats) {
+    const cbBatFmts = new Set(cbStats.batting.map(r => r.format));
+    const cbBowlFmts = new Set(cbStats.bowling.map(r => r.format));
+    const mergedBat = [...cbStats.batting, ...espnStats.batting.filter(r => !cbBatFmts.has(r.format))];
+    const mergedBowl = [...cbStats.bowling, ...espnStats.bowling.filter(r => !cbBowlFmts.has(r.format))];
+    liveStats = {
+      source: 'Cricbuzz + ESPNcricinfo',
+      batting: mergedBat,
+      bowling: mergedBowl,
+      quick: buildQuickSummary(mergedBat, mergedBowl)
+    };
+  } else if (cbStats) {
+    liveStats = cbStats;
+  } else if (espnStats) {
+    liveStats = espnStats;
+  } else if (wikiInfobox && wikiInfobox.columns && wikiInfobox.columns.length > 0) {
+    const bat = wikiInfobox.columns.map(c => {
+      const [h, f] = String(c.hundredsFifties || '—/—').split('/');
+      return {
+        format: c.format, matches: c.matches, innings: '—', runs: c.runs,
+        hs: c.topScore, avg: c.batAvg, sr: '—',
+        hundreds: (h || '—').trim(), fifties: (f || '—').trim(), fours: '—', sixes: '—'
+      };
+    });
+    const bowl = wikiInfobox.columns.map(c => ({
+      format: c.format, matches: c.matches, innings: '—', balls: c.deliveries,
+      runs: '—', wickets: c.wickets, bbi: c.bestBowling, econ: '—',
+      avg: c.bowlAvg, sr: '—', fiveW: c.fivefor
+    }));
+    liveStats = {
+      source: 'Wikipedia',
+      batting: bat,
+      bowling: bowl,
+      quick: buildQuickSummary(bat, bowl)
+    };
+  }
+
+  const result = {
+    name,
+    local: localPlayer,
+    bio: {
+      extract: summary?.extract || 'Registered IPL Mega Auction cricketer.',
+      thumbnail: espnStats?.thumbnail || summary?.thumbnail?.source || cbStats?.thumbnail || null,
+      wikiUrl: summary?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(name + ' cricketer')}`,
+      cricinfoUrl: espnStats?.profileUrl || `https://www.google.com/search?q=${encodeURIComponent(name + ' ESPNcricinfo IPL stats')}`,
+      cricbuzzUrl: cbStats?.profileUrl || `https://www.google.com/search?q=${encodeURIComponent(name + ' Cricbuzz stats')}`,
+      iplUrl: `https://www.iplt20.com/search?q=${encodeURIComponent(name)}`
+    },
+    liveStats,
+    webStats: wikiInfobox
+  };
+
+  if (fullStatsCache.size > 500) fullStatsCache.clear();
+  fullStatsCache.set(name.toLowerCase(), { data: result, fetchedAt: Date.now() });
+  return result;
+}
+
+app.get('/api/player-full-stats', async (req, res) => {
+  const name = String(req.query.name || '').trim().slice(0, 80);
+  if (!name) return res.status(400).json({ error: 'Missing name' });
+  try {
+    const result = await resolveLivePlayerStats(name);
+    res.json(result);
+  } catch {
+    const localPlayer = PLAYERS.find(p => p.name.toLowerCase() === name.toLowerCase()) || null;
+    res.json({
+      name,
+      local: localPlayer,
+      bio: { extract: 'Live stats temporarily unavailable.', thumbnail: null },
+      liveStats: null,
+      webStats: null
+    });
+  }
+});
+
+// JSON 404 for unknown API paths
+app.use('/api', (req, res) => res.status(404).json({ error: 'API route not found' }));
+
+// SPA fallback for /, /room, /room/:code, and any mistyped paths (prevents "Cannot GET /...")
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// ========================
+// FRANCHISE DEFINITIONS
+// ========================
+const FRANCHISES = [
+  { id: 'CSK',  name: 'Chennai Super Kings',          color: '#F9CD05', accent: '#F9CD05', text: '#111111' },
+  { id: 'MI',   name: 'Mumbai Indians',               color: '#004BA0', accent: '#3B82F6', text: '#FFFFFF' },
+  { id: 'RCB',  name: 'Royal Challengers Bengaluru',  color: '#D81B2A', accent: '#F43F5E', text: '#FFFFFF' },
+  { id: 'KKR',  name: 'Kolkata Knight Riders',        color: '#3A225D', accent: '#C084FC', text: '#F9CD05' },
+  { id: 'SRH',  name: 'Sunrisers Hyderabad',          color: '#F26522', accent: '#FB923C', text: '#111111' },
+  { id: 'RR',   name: 'Rajasthan Royals',             color: '#EA1A85', accent: '#F472B6', text: '#FFFFFF' },
+  { id: 'DC',   name: 'Delhi Capitals',               color: '#0078BC', accent: '#38BDF8', text: '#FFFFFF' },
+  { id: 'PBKS', name: 'Punjab Kings',                 color: '#DD1F2D', accent: '#FB7185', text: '#FFFFFF' },
+  { id: 'GT',   name: 'Gujarat Titans',               color: '#1B2133', accent: '#D4AF37', text: '#D4AF37' },
+  { id: 'LSG',  name: 'Lucknow Super Giants',         color: '#0057E2', accent: '#60A5FA', text: '#FFFFFF' }
+];
+
+const rooms = new Map();
+
+function genRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return rooms.has(code) ? genRoomCode() : code;
+}
+
+function cleanName(raw, fallback = 'Manager') {
+  const s = String(raw || '').replace(/[<>]/g, '').trim().slice(0, 20);
+  return s || fallback;
+}
+
+function hashPassword(password, salt = crypto.randomBytes(8).toString('hex')) {
+  const derived = crypto.scryptSync(String(password), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, key] = storedHash.split(':');
+  const derived = crypto.scryptSync(String(password), salt, 32).toString('hex');
+  try {
+    return crypto.timingSafeEqual(Buffer.from(key, 'hex'), Buffer.from(derived, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function nextIncrement(currentBidLakhs) {
+  if (currentBidLakhs < 100) return 5;   // < 1 Cr -> +5L
+  if (currentBidLakhs < 200) return 10;  // 1-2 Cr -> +10L
+  if (currentBidLakhs < 500) return 20;  // 2-5 Cr -> +20L
+  return 25;                             // 5 Cr+  -> +25L
+}
+
+function shuffleArray(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function buildQueue(poolMode) {
+  let list = PLAYERS.slice();
+  if (poolMode === 'blitz60') {
+    list = list.sort((a, b) => b.ovr - a.ovr).slice(0, 60);
+  } else if (poolMode === 'top120') {
+    list = list.sort((a, b) => b.ovr - a.ovr).slice(0, 120);
+  }
+  // Group by Set (1..8) and randomly shuffle players within each Set every auction
+  const bySet = new Map();
+  list.forEach(p => {
+    if (!bySet.has(p.set)) bySet.set(p.set, []);
+    bySet.get(p.set).push(p);
+  });
+  const result = [];
+  Array.from(bySet.keys()).sort((a, b) => a - b).forEach(setNum => {
+    result.push(...shuffleArray(bySet.get(setNum)));
+  });
+  return result;
+}
+
+function getMaxAllowedBid(room, team) {
+  const minSquad = room.settings.minSquad || 18;
+  const remainingRequired = Math.max(0, minSquad - team.squad.length - 1);
+  const reserveLakhs = remainingRequired * MIN_BASE_PRICE_LAKHS;
+  return Math.max(0, team.purseLakhs - reserveLakhs);
+}
+
+function createRoomState(hostSessionId, hostSocketId, hostName, hostPassword, settings) {
+  const code = genRoomCode();
+  const purseCr = Math.min(200, Math.max(60, Number(settings?.purseCr) || 120));
+  const timerSec = Math.min(30, Math.max(8, Number(settings?.timerSec) || 15));
+  const minSquad = Math.min(20, Math.max(18, Number(settings?.minSquad) || 18));
+  const maxSquad = 25;
+  const maxOverseas = 8;
+  const aiBots = Boolean(settings?.aiBots ?? true);
+  const poolMode = ['full333', 'top120', 'blitz60'].includes(settings?.poolMode) ? settings.poolMode : 'full333';
+
+  const teams = {};
+  FRANCHISES.forEach(f => {
+    teams[f.id] = {
+      ...f,
+      ownerSessionId: null,
+      ownerName: null,
+      online: false,
+      isBot: false,
+      purseLakhs: purseCr * 100,
+      startingPurseLakhs: purseCr * 100,
+      squad: [],
+      selectedXI: [],
+      selectedImpactSubs: [],
+      bowlingPlan: { powerplay: [], middle: [], death: [] },
+      xiLocked: false
+    };
+  });
+
+  const room = {
+    code,
+    hostSessionId,
+    status: 'LOBBY',       // LOBBY | LIVE | PAUSED | ENDED
+    phase: 'IDLE',         // IDLE | BIDDING | TRANSITION
+    settings: { purseCr, timerSec, minSquad, maxSquad, maxOverseas, aiBots, poolMode },
+    participants: {},      // sessionId -> { sessionId, socketId, name, teamId, online, disconnectTimer }
+    accounts: {},          // nameLower -> { sessionId, name, passwordHash }
+    teams,
+    queue: [],
+    currentIndex: -1,
+    currentPlayer: null,
+    currentBid: 0,
+    highestBidder: null,
+    bidHistory: [],        // [{ teamId, teamName, amount, time, isBot }]
+    timeLeft: timerSec,
+    unsold: [],
+    soldHistory: [],
+    isAccelerated: false,
+    chat: [],
+    trades: [],            // [{ id, fromTeam, toTeam, offerPlayerId, requestPlayerId, cashLakhs, status, createdAt }]
+    withdrawnTeams: [],    // [teamId] permanently withdrawn from current player
+    tempWithdrawnTeams: [],// [teamId] temporarily withdrawn from current player
+    accelNominations: {},  // teamId -> [playerId] (max 10 per team)
+    accelSubmitted: {},    // teamId -> boolean
+    preAccelSnapshot: null,// saved state before entering Accelerated Round
+    isDemoMode: false,
+    ratingsPublished: false,
+    ratings: null,
+    interval: null,
+    botTimeout: null,
+    transitionTimeout: null,
+    cleanupTimeout: null,
+    bidLock: false
+  };
+
+  const safeHostName = cleanName(hostName, 'Host');
+  room.participants[hostSessionId] = {
+    sessionId: hostSessionId,
+    socketId: hostSocketId,
+    name: safeHostName,
+    teamId: null,
+    online: true,
+    disconnectTimer: null
+  };
+  if (hostPassword) {
+    room.accounts[safeHostName.toLowerCase()] = {
+      sessionId: hostSessionId,
+      name: safeHostName,
+      passwordHash: hashPassword(hostPassword)
+    };
+  }
+
+  rooms.set(code, room);
+  return room;
+}
+
+function serializeRoom(room) {
+  const safeParticipants = {};
+  Object.values(room.participants).forEach(p => {
+    safeParticipants[p.sessionId] = {
+      name: p.name,
+      teamId: p.teamId,
+      online: p.online
+    };
+  });
+
+  const safeTeams = {};
+  const minReq = Math.max(18, room.settings.minSquad || 18);
+  Object.values(room.teams).forEach(t => {
+    const slotsToMin = Math.max(0, minReq - t.squad.length);
+    const reservedLakhs = Math.max(0, slotsToMin - 1) * MIN_BASE_PRICE_LAKHS;
+    safeTeams[t.id] = {
+      ...t,
+      maxAllowedBid: getMaxAllowedBid(room, t),
+      reservedLakhs,
+      slotsToMin,
+      overseasCount: t.squad.filter(p => p.overseas).length
+    };
+  });
+
+  const nextBid = room.currentPlayer
+    ? (room.highestBidder ? room.currentBid + nextIncrement(room.currentBid) : room.currentPlayer.basePrice)
+    : 0;
+
+  return {
+    code: room.code,
+    hostSessionId: room.hostSessionId,
+    status: room.status,
+    phase: room.phase,
+    settings: room.settings,
+    participants: safeParticipants,
+    teams: safeTeams,
+    currentIndex: room.currentIndex,
+    totalInQueue: room.queue.length,
+    currentPlayer: room.currentPlayer,
+    currentBid: room.currentBid,
+    nextBid,
+    highestBidder: room.highestBidder,
+    bidHistory: room.bidHistory.slice(-8),
+    timeLeft: room.timeLeft,
+    unsoldCount: room.unsold.length,
+    soldCount: room.soldHistory.length,
+    latestBuys: room.soldHistory.slice(-25).reverse().map(p => ({
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      ovr: p.ovr,
+      soldTo: p.soldTo,
+      soldPrice: p.soldPrice,
+      country: p.country
+    })),
+    upcomingInSet: (() => {
+      if (!room.queue.length) return [];
+      const remaining = room.queue.slice(room.currentIndex + 1);
+      const activeSet = room.currentPlayer ? room.currentPlayer.set : (remaining[0]?.set ?? null);
+      const inSet = room.isAccelerated
+        ? remaining
+        : remaining.filter(p => p.set === activeSet);
+      // Sort alphabetically in the preview strip so the exact random draw order stays a surprise
+      return inSet.slice().sort((a, b) => a.name.localeCompare(b.name)).map(p => ({
+        id: p.id,
+        name: p.name,
+        role: p.role,
+        ovr: p.ovr,
+        basePrice: p.basePrice,
+        country: p.country,
+        overseas: p.overseas,
+        retainedBy: p.retainedBy
+      }));
+    })(),
+    isAccelerated: room.isAccelerated,
+    setNames: SET_NAMES,
+    chat: room.chat.slice(-60),
+    trades: room.trades.slice(-30),
+    withdrawnTeams: room.withdrawnTeams || [],
+    tempWithdrawnTeams: room.tempWithdrawnTeams || [],
+    accelNominations: room.accelNominations || {},
+    accelSubmitted: room.accelSubmitted || {},
+    hasPreAccelSnapshot: Boolean(room.preAccelSnapshot),
+    isDemoMode: Boolean(room.isDemoMode),
+    ratingsPublished: Boolean(room.ratingsPublished),
+    unsoldPlayers: room.status === 'ACCEL_NOMINATE' ? room.unsold.map(p => ({
+      id: p.id, name: p.name, role: p.role, ovr: p.ovr, basePrice: p.basePrice,
+      country: p.country, overseas: p.overseas, set: p.set, form: p.form
+    })) : [],
+    ratings: room.ratings
+  };
+}
+
+function broadcastRoom(room) {
+  io.to(room.code).emit('room:update', serializeRoom(room));
+}
+
+function pushSystemMsg(room, text) {
+  room.chat.push({
+    system: true,
+    sender: 'AUCTIONEER',
+    teamId: 'SYS',
+    text,
+    time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
+  });
+}
+
+function canTeamBid(room, teamId, amountLakhs) {
+  const team = room.teams[teamId];
+  const player = room.currentPlayer;
+  if (!team || !player) return { ok: false, reason: 'No active player on the block' };
+  if (room.status !== 'LIVE' || room.phase !== 'BIDDING') return { ok: false, reason: 'Bidding is currently paused or transitioning' };
+  if (room.highestBidder === teamId) return { ok: false, reason: 'You already hold the highest bid' };
+  if (room.withdrawnTeams && room.withdrawnTeams.includes(teamId)) return { ok: false, reason: 'You withdrew from bidding on this player' };
+  if (team.squad.length >= room.settings.maxSquad) return { ok: false, reason: `Squad full (${room.settings.maxSquad} max)` };
+
+  const overseasCount = team.squad.filter(p => p.overseas).length;
+  if (player.overseas && overseasCount >= room.settings.maxOverseas) {
+    return { ok: false, reason: `Overseas limit reached (${room.settings.maxOverseas} max)` };
+  }
+
+  if (team.purseLakhs < amountLakhs) {
+    return { ok: false, reason: 'Insufficient purse remaining' };
+  }
+
+  const maxAllowed = getMaxAllowedBid(room, team);
+  if (amountLakhs > maxAllowed) {
+    const slotsLeft = Math.max(0, room.settings.minSquad - team.squad.length - 1);
+    const reserveCr = ((slotsLeft * MIN_BASE_PRICE_LAKHS) / 100).toFixed(2);
+    return {
+      ok: false,
+      reason: `Reserve guard: must keep ₹${reserveCr} Cr for ${slotsLeft} remaining min-squad slots`
+    };
+  }
+  return { ok: true };
+}
+
+function placeBid(room, teamId, expectedBid = null, isBot = false) {
+  if (room.bidLock) return { ok: false, reason: 'Bid processing — tap again' };
+  room.bidLock = true;
+  try {
+    const player = room.currentPlayer;
+    if (!player || room.status !== 'LIVE' || room.phase !== 'BIDDING') {
+      return { ok: false, reason: 'Bidding is not active' };
+    }
+    const amount = room.highestBidder ? room.currentBid + nextIncrement(room.currentBid) : player.basePrice;
+
+    // Race-condition protection for human clicks
+    if (!isBot && expectedBid !== null && Number(expectedBid) !== amount) {
+      return {
+        ok: false,
+        reason: `Bid moved to ₹${(amount / 100).toFixed(2)} Cr — click again to confirm`
+      };
+    }
+
+    const check = canTeamBid(room, teamId, amount);
+    if (!check.ok) return check;
+
+    room.currentBid = amount;
+    room.highestBidder = teamId;
+    room.timeLeft = room.settings.timerSec;
+    if (room.tempWithdrawnTeams) {
+      room.tempWithdrawnTeams = room.tempWithdrawnTeams.filter(id => id !== teamId);
+    }
+    room.bidHistory.push({
+      teamId,
+      teamName: room.teams[teamId].name,
+      amount,
+      isBot,
+      time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    });
+
+    io.to(room.code).emit('auction:bid', {
+      teamId,
+      teamName: room.teams[teamId].name,
+      amount,
+      playerName: player.name
+    });
+    broadcastRoom(room);
+    scheduleBotBid(room);
+    return { ok: true, amount };
+  } finally {
+    room.bidLock = false;
+  }
+}
+
+function getEligibleBots(room) {
+  if (!room.currentPlayer || !room.settings.aiBots) return [];
+  const player = room.currentPlayer;
+  const nextAmount = room.highestBidder ? room.currentBid + nextIncrement(room.currentBid) : player.basePrice;
+
+  let fairValue = player.basePrice;
+  if (player.ovr >= 94) fairValue = 1650 + (player.id % 5) * 150;
+  else if (player.ovr >= 91) fairValue = 1150 + (player.id % 5) * 120;
+  else if (player.ovr >= 88) fairValue = 750 + (player.id % 4) * 100;
+  else if (player.ovr >= 85) fairValue = 420 + (player.id % 4) * 60;
+  else if (player.ovr >= 82) fairValue = 220 + (player.id % 4) * 40;
+  else fairValue = Math.max(player.basePrice, 90 + (player.id % 3) * 30);
+
+  if (player.form === 'HOT') fairValue = Math.round(fairValue * 1.15);
+
+  return Object.values(room.teams).filter(t => {
+    if (!t.isBot) return false;
+    if (!canTeamBid(room, t.id, nextAmount).ok) return false;
+    const roleCount = t.squad.filter(p => p.role === player.role).length;
+    let roleMult = 1.0;
+    if (player.role === 'WK' && roleCount === 0) roleMult = 1.25;
+    else if (player.role === 'WK' && roleCount >= 2) roleMult = 0.5;
+    else if (roleCount >= 6) roleMult = 0.65;
+    return nextAmount <= Math.min(fairValue * roleMult, getMaxAllowedBid(room, t));
+  });
+}
+
+function checkAllManagersWithdrawn(room) {
+  if (room.status !== 'LIVE' || room.phase !== 'BIDDING' || !room.currentPlayer) return false;
+  const humanTeams = Object.values(room.teams).filter(t => t.ownerSessionId && !t.isBot);
+  if (humanTeams.length === 0) return false;
+
+  const withdrawnSet = new Set([...(room.withdrawnTeams || []), ...(room.tempWithdrawnTeams || [])]);
+  const botsWantBid = getEligibleBots(room).length > 0;
+  if (botsWantBid) return false;
+
+  if (!room.highestBidder) {
+    // If every human manager has withdrawn (temp or permanent), immediately mark player UNSOLD
+    const allOut = humanTeams.every(t => withdrawnSet.has(t.id));
+    if (allOut) {
+      pushSystemMsg(room, `All managers withdrew — ${room.currentPlayer.name} marked UNSOLD.`);
+      finalizeCurrentPlayer(room);
+      return true;
+    }
+  } else {
+    // If every OTHER human manager has withdrawn, immediately hammer SOLD to the highest bidder
+    const others = humanTeams.filter(t => t.id !== room.highestBidder);
+    if (others.length > 0 && others.every(t => withdrawnSet.has(t.id))) {
+      pushSystemMsg(room, `All other managers withdrew — ${room.currentPlayer.name} SOLD to ${room.highestBidder}!`);
+      finalizeCurrentPlayer(room);
+      return true;
+    }
+  }
+  return false;
+}
+
+function scheduleBotBid(room) {
+  if (room.botTimeout) clearTimeout(room.botTimeout);
+  if (room.status !== 'LIVE' || room.phase !== 'BIDDING' || !room.currentPlayer || !room.settings.aiBots) return;
+
+  const player = room.currentPlayer;
+  const eligibleBots = getEligibleBots(room);
+  if (eligibleBots.length === 0) return;
+
+  const delay = 1300 + Math.floor(Math.random() * 1900);
+  room.botTimeout = setTimeout(() => {
+    if (room.status !== 'LIVE' || room.phase !== 'BIDDING' || !room.currentPlayer || room.currentPlayer.id !== player.id) return;
+    const bot = eligibleBots[Math.floor(Math.random() * eligibleBots.length)];
+    placeBid(room, bot.id, null, true);
+  }, delay);
+}
+
+function finalizeCurrentPlayer(room) {
+  if (room.botTimeout) clearTimeout(room.botTimeout);
+  if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+  const player = room.currentPlayer;
+  if (!player || room.phase === 'TRANSITION') return;
+
+  room.phase = 'TRANSITION';
+
+  if (room.highestBidder) {
+    const team = room.teams[room.highestBidder];
+    team.purseLakhs -= room.currentBid;
+    const bought = { ...player, soldPrice: room.currentBid, soldTo: team.id };
+    team.squad.push(bought);
+    room.soldHistory.push(bought);
+    pushSystemMsg(room, `SOLD: ${player.name} joins ${team.id} for ₹${(room.currentBid / 100).toFixed(2)} Cr`);
+    io.to(room.code).emit('auction:result', {
+      status: 'SOLD',
+      player: bought,
+      teamId: team.id,
+      teamName: team.name,
+      price: room.currentBid
+    });
+  } else {
+    room.unsold.push(player);
+    pushSystemMsg(room, `UNSOLD: ${player.name} moves to Accelerated pool`);
+    io.to(room.code).emit('auction:result', {
+      status: 'UNSOLD',
+      player
+    });
+  }
+
+  room.currentPlayer = null;
+  room.highestBidder = null;
+  room.currentBid = 0;
+  room.bidHistory = [];
+  room.withdrawnTeams = [];
+  room.tempWithdrawnTeams = [];
+  broadcastRoom(room);
+
+  room.transitionTimeout = setTimeout(() => {
+    if (room.status === 'LIVE') loadNextPlayer(room);
+  }, TRANSITION_DELAY_MS);
+}
+
+function getShortTeams(room) {
+  const minReq = Math.max(18, room.settings.minSquad || 18);
+  return Object.values(room.teams).filter(t => (t.ownerSessionId || t.isBot) && t.squad.length < minReq);
+}
+
+function openAcceleratedNominations(room) {
+  if (!room.preAccelSnapshot && (room.status === 'LIVE' || room.status === 'PAUSED')) {
+    room.preAccelSnapshot = {
+      status: room.status,
+      phase: room.currentPlayer ? 'BIDDING' : 'IDLE',
+      queue: room.queue.slice(),
+      currentIndex: room.currentIndex,
+      currentPlayer: room.currentPlayer,
+      currentBid: room.currentBid,
+      highestBidder: room.highestBidder,
+      bidHistory: room.bidHistory.slice(),
+      timeLeft: room.timeLeft || room.settings.timerSec,
+      unsold: room.unsold.slice(),
+      isAccelerated: room.isAccelerated,
+      withdrawnTeams: (room.withdrawnTeams || []).slice(),
+      tempWithdrawnTeams: (room.tempWithdrawnTeams || []).slice()
+    };
+  }
+  if (room.interval) clearInterval(room.interval);
+  if (room.botTimeout) clearTimeout(room.botTimeout);
+  if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+  room.currentPlayer = null;
+  room.highestBidder = null;
+  room.currentBid = 0;
+  room.bidHistory = [];
+  room.withdrawnTeams = [];
+  room.tempWithdrawnTeams = [];
+  room.phase = 'IDLE';
+  room.status = 'ACCEL_NOMINATE';
+  room.accelNominations = {};
+  room.accelSubmitted = {};
+  pushSystemMsg(room, `Accelerated Round Nominations OPEN! Each franchise may nominate up to 10 unsold players (${room.unsold.length} available).`);
+  broadcastRoom(room);
+}
+
+function loadNextPlayer(room) {
+  room.currentIndex += 1;
+  if (room.currentIndex >= room.queue.length) {
+    const shortTeams = getShortTeams(room);
+    const humanTeams = Object.values(room.teams).filter(t => t.ownerSessionId && !t.isBot);
+    if (shortTeams.length > 0 && room.unsold.length > 0) {
+      if (humanTeams.length > 0) {
+        openAcceleratedNominations(room);
+        return;
+      }
+      room.queue = shuffleArray(room.unsold);
+      room.unsold = [];
+      room.currentIndex = 0;
+      room.isAccelerated = true;
+      pushSystemMsg(room, `Auto-Accelerated Round started with ${room.queue.length} unsold players.`);
+    } else {
+      finishAuction(room);
+      return;
+    }
+  }
+  room.currentPlayer = room.queue[room.currentIndex];
+  room.currentBid = 0;
+  room.highestBidder = null;
+  room.bidHistory = [];
+  room.withdrawnTeams = [];
+  room.tempWithdrawnTeams = [];
+  room.timeLeft = room.settings.timerSec;
+  room.phase = 'BIDDING';
+  broadcastRoom(room);
+  scheduleBotBid(room);
+  if (room.currentPlayer?.name) {
+    resolveLivePlayerStats(room.currentPlayer.name).catch(() => {});
+  }
+  const nextUp = room.queue[room.currentIndex + 1];
+  if (nextUp?.name) {
+    setTimeout(() => resolveLivePlayerStats(nextUp.name).catch(() => {}), 800);
+  }
+}
+
+function startTimer(room) {
+  if (room.interval) clearInterval(room.interval);
+  room.interval = setInterval(() => {
+    if (room.status !== 'LIVE' || room.phase !== 'BIDDING' || !room.currentPlayer) return;
+    room.timeLeft -= 1;
+    io.to(room.code).emit('auction:tick', { timeLeft: room.timeLeft });
+    if (room.timeLeft <= 0) {
+      finalizeCurrentPlayer(room);
+    }
+  }, 1000);
+}
+
+// ========================
+// POST-AUCTION DUAL ANALYTICS ENGINE (PLAYING XII + SQUAD & BACKUP DEPTH)
+// ========================
+function pickBestXI(squad) {
+  const sorted = [...squad].sort((a, b) => b.ovr - a.ovr);
+  const xi = [];
+  let ovCount = 0;
+
+  const tryAdd = (p) => {
+    if (xi.find(x => x.id === p.id)) return false;
+    if (p.overseas && ovCount >= 4) return false;
+    xi.push(p);
+    if (p.overseas) ovCount++;
+    return true;
+  };
+
+  const wk = sorted.find(p => p.role === 'WK');
+  if (wk) tryAdd(wk);
+  sorted.filter(p => p.role === 'BAT').slice(0, 3).forEach(tryAdd);
+  sorted.filter(p => p.role === 'AR').slice(0, 2).forEach(tryAdd);
+  sorted.filter(p => p.role === 'BOWL').slice(0, 3).forEach(tryAdd);
+
+  for (const p of sorted) {
+    if (xi.length >= 11) break;
+    tryAdd(p);
+  }
+  // Pick up to 4 Impact Players (substitutes) obeying IPL Overseas rules
+  const impactSubs = [];
+  for (const p of sorted) {
+    if (impactSubs.length >= 4) break;
+    if (xi.find(x => x.id === p.id)) continue;
+    if (p.overseas && ovCount >= 4) continue;
+    impactSubs.push(p);
+  }
+  return { xi, impactSubs };
+}
+
+function buildDefaultBowlingPlan(xi, impactSubs) {
+  const pool = [...(xi || []), ...(impactSubs || [])];
+  const bowlers = pool.filter(p => p.role === 'BOWL' || p.role === 'AR').sort((a, b) => b.ovr - a.ovr);
+  const slim = (p) => ({ id: p.id, name: p.name, role: p.role, ovr: p.ovr });
+  return {
+    powerplay: bowlers.slice(0, 3).map(slim),
+    middle: bowlers.slice(1, 5).map(slim),
+    death: bowlers.slice(0, 3).map(slim)
+  };
+}
+
+function scoreToGradeGlobal(s) {
+  return s >= 90 ? 'S' :
+    s >= 84 ? 'A+' :
+    s >= 78 ? 'A' :
+    s >= 70 ? 'B+' :
+    s >= 60 ? 'B' :
+    s >= 45 ? 'C' : 'D';
+}
+
+function clampScore(v, lo = 35, hi = 98) {
+  return Math.max(lo, Math.min(hi, Math.round(v)));
+}
+
+function buildStrengthsAndGaps(t) {
+  const strengths = [];
+  const gaps = [];
+  const m = t.metrics;
+  const targetSquad = t.minSquadRequired || 18;
+  const bc = t.backupChecklist || {};
+
+  if (m.batting >= 82) strengths.push(`High-ceiling Playing XII batting unit (${m.batting}/100)`);
+  else if (m.batting >= 74) strengths.push(`Reliable Playing XII batting core (${m.batting}/100)`);
+
+  if (m.bowling >= 82) strengths.push(`Incisive Playing XII bowling attack (${m.bowling}/100)`);
+  else if (m.bowling >= 74) strengths.push(`Balanced bowling options across phases (${m.bowling}/100)`);
+
+  if (m.allRound >= 78) strengths.push(`Strong all-round flexibility (${m.allRound}/100)`);
+  if (t.impactSub) strengths.push(`Impact option ${t.impactSub.name} (${t.impactSub.role}, OVR ${t.impactSub.ovr}) enhances tactical depth`);
+  if (t.meetsMinSquad) strengths.push(`Meets mandatory ${targetSquad}-player minimum (${t.squadCount}/25 signed)`);
+  if (m.backupCoverage >= 80) strengths.push(`Comprehensive bench & injury cover (${m.backupCoverage}/100)`);
+  if (m.benchQuality >= 80) strengths.push(`Strong reserve bench (${t.benchCount} backups, quality ${m.benchQuality}/100)`);
+  if (m.formStars >= 82) strengths.push(`Sharp recent T20 form across starters (${m.formStars}/100)`);
+  if (m.value >= 80) strengths.push(`Efficient purse deployment (${m.value}/100 value index)`);
+
+  if (!t.meetsMinSquad) gaps.push(`Below mandatory ${targetSquad}-player minimum (${t.squadCount}/${targetSquad} signed, incurring a -12 squad penalty)`);
+  if (m.batting < 74) gaps.push(`Playing XII batting firepower (${m.batting}/100) trails top contenders`);
+  if (m.bowling < 74) gaps.push(`Bowling penetration (${m.bowling}/100) leaves middle/death overs vulnerable`);
+  if (m.allRound < 68) gaps.push(`Limited all-round depth (${m.allRound}/100) restricts match-day flexibility`);
+  if (t.roleSplit && t.roleSplit.WK === 0) gaps.push('No specialist wicketkeeper signed');
+  else if (!bc.backupWK) gaps.push('No backup wicketkeeper on the bench');
+  if (!bc.backupBowl) gaps.push('Thin specialist bowling reserves on the bench');
+  if (!bc.backupOS) gaps.push('No overseas reserve cover on the bench');
+  if (!t.impactSub && t.squadCount >= 12) gaps.push('No Impact Player named');
+
+  if (strengths.length === 0 && t.squadCount > 0) strengths.push('Balanced developmental roster with upside');
+  if (gaps.length === 0 && t.squadCount > 0) gaps.push('No major structural or backup weaknesses identified');
+
+  t.strengths = strengths.slice(0, 5);
+  t.gaps = gaps.slice(0, 4);
+}
+
+function buildDetailedAIReport(t, rank, totalTeams, neighborAbove, neighborBelow) {
+  const m = t.metrics;
+  const xi = t.bestXI || [];
+  const bench = t.bench || [];
+  const bp = t.bowlingPlan || { powerplay: [], middle: [], death: [] };
+  const spentCr = ((t.spentLakhs || 0) / 100).toFixed(2);
+  const leftCr = ((t.purseLeftLakhs || 0) / 100).toFixed(2);
+
+  // Exact weighted contribution breakdown so math visibly equals overall
+  const p12Contrib = (t.playing12Rating * 0.60).toFixed(1);
+  const sqContrib = (t.squadDepthRating * 0.40).toFixed(1);
+
+  const openers = xi.slice(0, 2).map(p => `${p.name} (${p.ovr})`).join(' and ');
+  const oneDown = xi[2] ? `${xi[2].name} (${xi[2].ovr})` : null;
+  const middle = xi.slice(3, 5).map(p => `${p.name} (${p.ovr})`).join(' and ');
+  const finishers = xi.slice(5, 7).map(p => `${p.name} (${p.ovr})`).join(' and ');
+
+  const ppNames = (bp.powerplay || []).map(b => b.name).join(', ') || 'not explicitly assigned';
+  const midNames = (bp.middle || []).map(b => b.name).join(', ') || 'not explicitly assigned';
+  const deathNames = (bp.death || []).map(b => b.name).join(', ') || 'not explicitly assigned';
+
+  const topReserves = [...bench].sort((a, b) => b.ovr - a.ovr).slice(0, 3).map(p => `${p.name} (${p.role}, ${p.ovr})`).join(', ');
+
+  const units = [
+    { name: 'Playing XII Batting', val: m.batting },
+    { name: 'Playing XII Bowling', val: m.bowling },
+    { name: 'All-Round Core', val: m.allRound },
+    { name: 'Tactical Balance', val: m.balance },
+    { name: 'Recent Form', val: m.formStars }
+  ].sort((a, b) => b.val - a.val);
+  const bestUnit = units[0];
+  const lowestUnit = units[units.length - 1];
+
+  // 1. Score Derivation & Ranking Rationale
+  let tierDesc = '';
+  if (rank === 1) {
+    const lead = neighborBelow ? Math.max(0, t.overall - neighborBelow.overall) : 0;
+    const edgeText = neighborBelow
+      ? (lead > 0
+        ? `edging out #2 ${neighborBelow.teamId} (${neighborBelow.overall}/100) by ${lead} rating point${lead === 1 ? '' : 's'}`
+        : `taking the #1 tie-breaker over #2 ${neighborBelow.teamId} (${neighborBelow.overall}/100) on stronger match-day balance`)
+      : 'leading the entire table';
+    tierDesc = `${t.teamName} (${t.teamId}) earned #1 overall with a composite rating of ${t.overall}/100 (Grade ${t.grade}), ${edgeText}. The score comes directly from 60% Playing XII Strength (${t.playing12Rating}/100 → ${p12Contrib} pts) plus 40% Full Squad Depth (${t.squadDepthRating}/100 → ${sqContrib} pts). Their highest-scoring pillar is ${bestUnit.name} (${bestUnit.val}/100), giving them the most complete title-ready blueprint in this auction.`;
+  } else if (rank <= 3) {
+    const behind = neighborAbove ? Math.max(0, neighborAbove.overall - t.overall) : 0;
+    const ahead = neighborBelow ? Math.max(0, t.overall - neighborBelow.overall) : 0;
+    tierDesc = `${t.teamName} (${t.teamId}) finished #${rank} overall at ${t.overall}/100 (Grade ${t.grade}), firmly in the playoff contender tier. Their rating combines 60% Playing XII (${t.playing12Rating}/100 → ${p12Contrib} pts) and 40% Full Squad Depth (${t.squadDepthRating}/100 → ${sqContrib} pts). They sit ${behind === 0 ? 'level on points with' : `${behind} point${behind === 1 ? '' : 's'} behind`} #${rank - 1} ${neighborAbove ? neighborAbove.teamId : ''} primarily due to ${lowestUnit.name.toLowerCase()} (${lowestUnit.val}/100)${neighborBelow ? `, while holding a ${ahead}-point cushion over #${rank + 1} ${neighborBelow.teamId}` : ''}.`;
+  } else if (rank <= Math.max(4, totalTeams - 2)) {
+    const behind = neighborAbove ? Math.max(0, neighborAbove.overall - t.overall) : 0;
+    tierDesc = `${t.teamName} (${t.teamId}) placed #${rank} overall with ${t.overall}/100 (Grade ${t.grade}), derived from 60% Playing XII (${t.playing12Rating}/100 → ${p12Contrib} pts) and 40% Squad Depth (${t.squadDepthRating}/100 → ${sqContrib} pts). While ${bestUnit.name} (${bestUnit.val}/100) keeps them competitive in any single fixture, finishing ${behind} point${behind === 1 ? '' : 's'} behind #${rank - 1} ${neighborAbove ? neighborAbove.teamId : ''} reflects lower consistency in ${lowestUnit.name.toLowerCase()} (${lowestUnit.val}/100) and bench margins.`;
+  } else {
+    const behind = neighborAbove ? Math.max(0, neighborAbove.overall - t.overall) : 0;
+    tierDesc = `${t.teamName} (${t.teamId}) ranked #${rank} overall at ${t.overall}/100 (Grade ${t.grade}), calculated from 60% Playing XII (${t.playing12Rating}/100 → ${p12Contrib} pts) and 40% Squad Depth (${t.squadDepthRating}/100 → ${sqContrib} pts). Although ${bestUnit.name} (${bestUnit.val}/100) gives them a competitive foundation, trailing #${rank - 1} ${neighborAbove ? neighborAbove.teamId : ''} by ${behind} point${behind === 1 ? '' : 's'} stems from thinner margins in ${lowestUnit.name.toLowerCase()} (${lowestUnit.val}/100) and overall roster balance.`;
+  }
+
+  // 2. Batting Order Assessment
+  const battingTone = m.batting >= 84 ? 'explosive, match-winning' : m.batting >= 76 ? 'well-structured, dependable' : m.batting >= 68 ? 'functional but slightly top-heavy' : 'fragile and underpowered';
+  const battingDetail = xi.length >= 7
+    ? `Rated ${m.batting}/100 for Playing XII Batting (28% of XII score) — a ${battingTone} order. The innings is set up by openers ${openers}${oneDown ? `, anchored at #3 by ${oneDown}` : ''}, supported through the middle overs by ${middle}, and closed out by finishers ${finishers}. Combined with a Recent Form score of ${m.formStars}/100, this batting spine directly explains their Playing XII output.`
+    : `Rated ${m.batting}/100 for Playing XII Batting based on the ${xi.length} selected starters (${xi.map(p => p.name).join(', ') || 'none'}).`;
+
+  // 3. Bowling Attack & Phase Plan
+  const bowlingTone = m.bowling >= 84 ? 'high-impact, wicket-taking' : m.bowling >= 76 ? 'disciplined, multi-phase' : m.bowling >= 68 ? 'serviceable but light on strike options' : 'exposed under pressure';
+  const impactPhrase = t.impactSub
+    ? `Naming ${t.impactSub.name} (${t.impactSub.role}, OVR ${t.impactSub.ovr}) as the primary Impact Player adds crucial tactical flexibility, lifting Tactical Balance to ${m.balance}/100.`
+    : `Without a high-impact substitute option, Tactical Balance sits at ${m.balance}/100.`;
+  const bowlingDetail = `Rated ${m.bowling}/100 for Playing XII Bowling (28% of XII score) with an All-Round rating of ${m.allRound}/100 — a ${bowlingTone} unit. Phase assignments cover Powerplay (1–6): ${ppNames}; Middle Overs (7–15): ${midNames}; and Death Overs (16–20): ${deathNames}. ${impactPhrase}`;
+
+  // 4. Squad Depth, Bench & Purse Value
+  const missingBackups = [];
+  if (t.backupChecklist) {
+    if (!t.backupChecklist.backupWK) missingBackups.push('backup wicketkeeper');
+    if (!t.backupChecklist.backupBat) missingBackups.push('reserve batter');
+    if (!t.backupChecklist.backupAR) missingBackups.push('reserve all-rounder');
+    if (!t.backupChecklist.backupBowl) missingBackups.push('2+ reserve bowlers');
+    if (!t.backupChecklist.backupOS) missingBackups.push('overseas backup');
+  }
+  const complianceText = t.meetsMinSquad
+    ? `They cleared the mandatory ${t.minSquadRequired}-player minimum (${t.squadCount}/25 players, ${t.overseasCount}/8 OS) with ₹${spentCr} Cr spent and ₹${leftCr} Cr left in purse (Value Efficiency: ${m.value}/100).`
+    : `A -12 squad penalty reduced their depth score because only ${t.squadCount} of the mandatory ${t.minSquadRequired} players were signed (₹${spentCr} Cr spent, ₹${leftCr} Cr left; Value Efficiency: ${m.value}/100).`;
+  const benchText = bench.length > 0
+    ? `Backup Coverage scored ${m.backupCoverage}/100 and Bench Quality scored ${m.benchQuality}/100${topReserves ? `, headlined by reserves ${topReserves}` : ''}.${missingBackups.length ? ` Missing bench cover: ${missingBackups.join(', ')}.` : ' Every role has direct injury cover on the bench.'}`
+    : `No bench reserves were available beyond the Starting XII, capping Squad Depth at ${t.squadDepthRating}/100.`;
+  const depthDetail = `Full Squad Depth scored ${t.squadDepthRating}/100 (Grade ${t.squadGrade}, 40% of overall score). ${complianceText} ${benchText}`;
+
+  // 5. Verdict Summary
+  const keyTakeaway = (t.gaps && t.gaps.length && !t.gaps[0].startsWith('No major'))
+    ? `What earned ${t.overall}/100: ${t.strengths[0] || bestUnit.name}. What prevented an even higher score: ${t.gaps[0]}.`
+    : `What earned ${t.overall}/100: ${t.strengths.slice(0, 2).join('; ')} with no critical roster vulnerabilities.`;
+
+  return {
+    headline: tierDesc,
+    batting: battingDetail,
+    bowling: bowlingDetail,
+    depth: depthDetail,
+    takeaway: keyTakeaway
+  };
+}
+
+function buildAIExplanation(t, rank, totalTeams, neighborAbove, neighborBelow) {
+  const rep = buildDetailedAIReport(t, rank, totalTeams, neighborAbove, neighborBelow);
+  t.aiReport = rep;
+  return `${rep.headline} ${rep.takeaway}`;
+}
+
+function recalculateReorderedScores(list) {
+  // Preserve original score ladder sorted descending so #1 >= #2 >= #3...
+  const baseScores = list.map(t => t.origOverall ?? t.overall);
+  const sortedDesc = [...baseScores].sort((a, b) => b - a);
+
+  list.forEach((t, i) => {
+    t.rank = i + 1;
+    t.aiRank = i + 1;
+    const targetOverall = sortedDesc[i];
+    const origOverall = t.origOverall ?? t.overall;
+    const origP12 = t.origPlaying12Rating ?? t.playing12Rating;
+    const origSq = t.origSquadDepthRating ?? t.squadDepthRating;
+    const origM = t.origMetrics || t.metrics;
+
+    const delta = targetOverall - origOverall;
+
+    // Shift Playing XII and Squad Depth proportionally so 0.60*XII + 0.40*Squad == targetOverall
+    let newP12 = clampScore(origP12 + delta, 35, 98);
+    let newSq = clampScore(origSq + delta, 35, 98);
+    // Exact integer reconciliation so displayed math always equals targetOverall
+    let calc = Math.round(newP12 * 0.60 + newSq * 0.40);
+    let guard = 0;
+    while (calc !== targetOverall && guard < 25) {
+      if (calc < targetOverall) {
+        if (newP12 < 98) newP12 += 1;
+        else if (newSq < 98) newSq += 1;
+        else break;
+      } else {
+        if (newP12 > 35) newP12 -= 1;
+        else if (newSq > 35) newSq -= 1;
+        else break;
+      }
+      calc = Math.round(newP12 * 0.60 + newSq * 0.40);
+      guard++;
+    }
+
+    t.playing12Rating = newP12;
+    t.playing12Grade = scoreToGradeGlobal(newP12);
+    t.squadDepthRating = newSq;
+    t.squadGrade = scoreToGradeGlobal(newSq);
+    t.overall = Math.round(newP12 * 0.60 + newSq * 0.40);
+    t.grade = scoreToGradeGlobal(t.overall);
+
+    // Calibrate the 8 sub-metrics smoothly so bars match the updated XII & Squad scores
+    const p12Shift = newP12 - origP12;
+    const sqShift = newSq - origSq;
+    t.metrics = {
+      batting: clampScore(origM.batting + p12Shift, 35, 98),
+      bowling: clampScore(origM.bowling + p12Shift, 35, 98),
+      allRound: clampScore(origM.allRound + p12Shift, 35, 98),
+      balance: clampScore(origM.balance + Math.round(p12Shift * 0.8), 35, 98),
+      formStars: clampScore(origM.formStars + p12Shift, 35, 98),
+      backupCoverage: clampScore(origM.backupCoverage + Math.round(sqShift * 0.85), 30, 100),
+      benchQuality: clampScore(origM.benchQuality + sqShift, 35, 98),
+      value: clampScore(origM.value + Math.round(sqShift * 0.9), 35, 98)
+    };
+    buildStrengthsAndGaps(t);
+  });
+
+  // Recompute Playing XII & Squad sub-ranks
+  [...list].sort((a, b) => b.playing12Rating - a.playing12Rating).forEach((t, i) => { t.playing12Rank = i + 1; });
+  [...list].sort((a, b) => b.squadDepthRating - a.squadDepthRating).forEach((t, i) => { t.squadRank = i + 1; });
+
+  list.forEach((t, i) => {
+    t.aiExplanation = buildAIExplanation(t, i + 1, list.length, list[i - 1] || null, list[i + 1] || null);
+  });
+}
+
+function calculateTeamRatings(room) {
+  const activeTeams = Object.values(room.teams).filter(t => t.ownerSessionId || t.isBot || t.squad.length > 0);
+  const avgOvr = (arr) => arr.length ? arr.reduce((s, p) => s + p.ovr, 0) / arr.length : 0;
+
+  const scored = activeTeams.map(team => {
+    const sq = team.squad;
+    const auto = pickBestXI(sq);
+    const xi = (team.selectedXI && team.selectedXI.length > 0) ? team.selectedXI : auto.xi;
+    const impactSubs = (team.selectedXI && team.selectedXI.length > 0) ? (team.selectedImpactSubs || []) : auto.impactSubs;
+    const impactSub = impactSubs.length > 0 ? [...impactSubs].sort((a, b) => b.ovr - a.ovr)[0] : null;
+    const playingXII = impactSub ? [...xi, impactSub] : [...xi];
+    const p12Ids = new Set(playingXII.map(p => p.id));
+    const bench = sq.filter(p => !p12Ids.has(p.id));
+
+    // ---- PART A: PLAYING XII RATING (0-100, Weight 65%) ----
+    const p12Bat = playingXII.filter(p => p.role === 'BAT' || p.role === 'WK');
+    const p12Bowl = playingXII.filter(p => p.role === 'BOWL');
+    const p12AR = playingXII.filter(p => p.role === 'AR');
+    const p12WK = playingXII.filter(p => p.role === 'WK');
+    const p12Hot = playingXII.filter(p => p.form === 'HOT').length;
+
+    const p12Batting = playingXII.length === 0 ? 0 : Math.min(100, Math.round(
+      (avgOvr([...p12Bat, ...p12AR].sort((a, b) => b.ovr - a.ovr).slice(0, 7)) * 0.86) +
+      Math.min(16, p12Bat.length * 3)
+    ));
+
+    const p12Bowling = playingXII.length === 0 ? 0 : Math.min(100, Math.round(
+      (avgOvr([...p12Bowl, ...p12AR].sort((a, b) => b.ovr - a.ovr).slice(0, 6)) * 0.86) +
+      Math.min(16, p12Bowl.length * 3.5)
+    ));
+
+    const p12AllRound = playingXII.length === 0 ? 0 : Math.min(100, Math.round(
+      (avgOvr(p12AR.slice(0, 4)) * 0.65) + Math.min(38, p12AR.length * 12)
+    ));
+
+    let p12Balance = 0;
+    if (playingXII.length > 0) {
+      p12Balance = 32;
+      if (p12WK.length >= 1) p12Balance += 18;
+      if (p12Bowl.length + p12AR.length >= 6) p12Balance += 18;
+      else if (p12Bowl.length + p12AR.length >= 5) p12Balance += 12;
+      if (p12Bat.length + p12AR.length >= 7) p12Balance += 16;
+      if (impactSub) p12Balance += 16; // Official Playing XII Impact advantage
+    }
+
+    const p12Form = playingXII.length === 0 ? 0 : Math.min(100, Math.round(
+      (avgOvr(playingXII) * 0.74) + Math.min(26, p12Hot * 4.2)
+    ));
+
+    const playing12Rating = playingXII.length === 0 ? 0 : Math.round(
+      p12Batting * 0.28 +
+      p12Bowling * 0.28 +
+      p12AllRound * 0.14 +
+      p12Balance * 0.15 +
+      p12Form * 0.15
+    );
+
+    // ---- PART B: FULL SQUAD & REAL-LIFE BACKUP RATING (0-100, Min 18 Players Rule) ----
+    const benchWK = bench.filter(p => p.role === 'WK');
+    const benchBat = bench.filter(p => p.role === 'BAT');
+    const benchAR = bench.filter(p => p.role === 'AR');
+    const benchBowl = bench.filter(p => p.role === 'BOWL');
+    const benchOS = bench.filter(p => p.overseas);
+    const benchInd = bench.filter(p => !p.overseas);
+
+    // Backup coverage checklist (like real IPL franchise scouting)
+    let backupCoverage = 0;
+    if (sq.length > 0) {
+      if (benchWK.length >= 1) backupCoverage += 22;
+      if (benchBat.length >= 1) backupCoverage += 18;
+      if (benchAR.length >= 1) backupCoverage += 18;
+      if (benchBowl.length >= 2) backupCoverage += 24;
+      else if (benchBowl.length === 1) backupCoverage += 14;
+      if (benchOS.length >= 2) backupCoverage += 18;
+      else if (benchOS.length === 1) backupCoverage += 10;
+    }
+
+    const benchQuality = bench.length === 0 ? 0 : Math.min(100, Math.round(
+      avgOvr([...bench].sort((a, b) => b.ovr - a.ovr).slice(0, 6)) * 1.05
+    ));
+
+    const targetSquad = Math.max(18, room.settings.minSquad || 18);
+    const meetsMinSquad = sq.length >= targetSquad;
+    const squadCompleteness = sq.length === 0 ? 0 : Math.min(100, Math.round((sq.length / targetSquad) * 100));
+
+    const spentLakhs = team.startingPurseLakhs - team.purseLakhs;
+    const totalOvr = sq.reduce((s, p) => s + p.ovr, 0);
+    const valueScore = sq.length === 0 ? 0 : Math.min(100, Math.round(
+      Math.min(100, (totalOvr / Math.max(1, spentLakhs / 100)) * 7.2)
+    ));
+
+    const rawSquadRating = sq.length === 0 ? 0 : Math.round(
+      backupCoverage * 0.35 +
+      benchQuality * 0.25 +
+      squadCompleteness * 0.25 +
+      valueScore * 0.15
+    );
+    // Official 18-player minimum rule penalty if squad is incomplete
+    const squadDepthRating = sq.length === 0 ? 0 : (meetsMinSquad ? rawSquadRating : Math.max(0, rawSquadRating - 12));
+
+    const scoreToGrade = (s) =>
+      s >= 90 ? 'S' :
+      s >= 84 ? 'A+' :
+      s >= 78 ? 'A' :
+      s >= 70 ? 'B+' :
+      s >= 60 ? 'B' :
+      s >= 45 ? 'C' : 'D';
+
+    const playing12Grade = scoreToGrade(playing12Rating);
+    const squadGrade = scoreToGrade(squadDepthRating);
+
+    // Combined reference score (60% Playing XII + 40% Full Squad)
+    const overall = sq.length === 0 ? 0 : Math.round(
+      playing12Rating * 0.60 + squadDepthRating * 0.40
+    );
+    const grade = scoreToGrade(overall);
+
+    // Real-life scouting report (Strengths & Backup Gaps)
+    const strengths = [];
+    const gaps = [];
+    if (p12Batting >= 83) strengths.push('Explosive Playing XII batting unit');
+    if (p12Bowling >= 83) strengths.push('Lethal Playing XII bowling attack');
+    if (impactSub) strengths.push(`Tactical Impact Player: ${impactSub.name} (${impactSub.role})`);
+    if (meetsMinSquad) strengths.push(`Meets official ${targetSquad}-player minimum squad rule (${sq.length}/25)`);
+    if (backupCoverage >= 80) strengths.push('Complete real-life bench & injury cover across all roles');
+    if (benchQuality >= 82) strengths.push(`High-quality bench (${bench.length} backups avg ${Math.round(avgOvr(bench))} OVR)`);
+    if (p12Hot >= 5) strengths.push(`${p12Hot} starters in HOT 2026 form`);
+
+    if (!meetsMinSquad) gaps.push(`Under ${targetSquad}-player minimum squad rule (${sq.length}/${targetSquad} signed — -12 squad penalty)`);
+    if (p12WK.length === 0) gaps.push('No specialist Wicketkeeper in Playing XII');
+    if (benchWK.length === 0) gaps.push('No backup Wicketkeeper on the bench');
+    if (benchBowl.length < 2) gaps.push('Thin bowling injury cover on the bench');
+    if (benchOS.length === 0) gaps.push('No overseas backup on the bench');
+    if (!impactSub && sq.length >= 12) gaps.push('No Impact Player selected');
+    if (strengths.length === 0 && sq.length > 0) strengths.push('Balanced developmental squad');
+    if (gaps.length === 0 && sq.length > 0) gaps.push('Zero structural or backup gaps detected');
+
+    return {
+      teamId: team.id,
+      teamName: team.name,
+      color: team.color,
+      accent: team.accent,
+      ownerName: team.isBot ? 'AI Franchise Bot' : (team.ownerName || 'Unclaimed'),
+      squadCount: sq.length,
+      minSquadRequired: targetSquad,
+      meetsMinSquad,
+      benchCount: bench.length,
+      overseasCount: sq.filter(p => p.overseas).length,
+      roleSplit: {
+        BAT: sq.filter(p => p.role === 'BAT').length,
+        WK: sq.filter(p => p.role === 'WK').length,
+        AR: sq.filter(p => p.role === 'AR').length,
+        BOWL: sq.filter(p => p.role === 'BOWL').length
+      },
+      backupChecklist: {
+        backupWK: benchWK.length > 0,
+        backupBat: benchBat.length > 0,
+        backupAR: benchAR.length > 0,
+        backupBowl: benchBowl.length >= 2,
+        backupOS: benchOS.length > 0,
+        backupInd: benchInd.length >= 2
+      },
+      spentLakhs,
+      purseLeftLakhs: team.purseLakhs,
+      overall,
+      grade,
+      playing12Rating,
+      playing12Grade,
+      squadDepthRating,
+      squadGrade,
+      metrics: {
+        batting: p12Batting,
+        bowling: p12Bowling,
+        allRound: p12AllRound,
+        balance: p12Balance,
+        formStars: p12Form,
+        backupCoverage,
+        benchQuality,
+        value: valueScore
+      },
+      bestXI: xi.map(p => ({ id: p.id, name: p.name, role: p.role, ovr: p.ovr, overseas: p.overseas, soldPrice: p.soldPrice })),
+      impactSub: impactSub ? { id: impactSub.id, name: impactSub.name, role: impactSub.role, ovr: impactSub.ovr, overseas: impactSub.overseas } : null,
+      impactSubs: impactSubs.map(p => ({ id: p.id, name: p.name, role: p.role, ovr: p.ovr, overseas: p.overseas })),
+      bench: bench.map(p => ({ id: p.id, name: p.name, role: p.role, ovr: p.ovr, overseas: p.overseas })),
+      bowlingPlan: (team.bowlingPlan && (team.bowlingPlan.powerplay?.length || team.bowlingPlan.middle?.length || team.bowlingPlan.death?.length))
+        ? team.bowlingPlan
+        : buildDefaultBowlingPlan(xi, impactSubs),
+      strengths,
+      gaps
+    };
+  });
+
+  // Compute independent ranks for Playing XII, Full Squad, and Combined
+  [...scored].sort((a, b) => b.playing12Rating - a.playing12Rating).forEach((t, i) => { t.playing12Rank = i + 1; });
+  [...scored].sort((a, b) => b.squadDepthRating - a.squadDepthRating).forEach((t, i) => { t.squadRank = i + 1; });
+  scored.sort((a, b) => b.overall - a.overall);
+  scored.forEach((t, i) => {
+    t.rank = i + 1;
+    t.aiRank = i + 1;
+    t.origAiRank = i + 1;
+    t.origOverall = t.overall;
+    t.origGrade = t.grade;
+    t.origPlaying12Rating = t.playing12Rating;
+    t.origSquadDepthRating = t.squadDepthRating;
+    t.origMetrics = { ...t.metrics };
+    buildStrengthsAndGaps(t);
+  });
+  scored.forEach((t, i) => {
+    t.aiExplanation = buildAIExplanation(t, i + 1, scored.length, scored[i - 1] || null, scored[i + 1] || null);
+  });
+
+  const allSold = room.soldHistory;
+  const mostExpensive = allSold.length ? [...allSold].sort((a, b) => b.soldPrice - a.soldPrice)[0] : null;
+  const bestSteal = allSold.length
+    ? [...allSold].sort((a, b) => (b.ovr / Math.max(30, b.soldPrice)) - (a.ovr / Math.max(30, a.soldPrice)))[0]
+    : null;
+  const bestPlaying12Team = scored.length ? [...scored].sort((a, b) => b.playing12Rating - a.playing12Rating)[0] : null;
+  const bestBenchTeam = scored.length ? [...scored].sort((a, b) => b.squadDepthRating - a.squadDepthRating)[0] : null;
+
+  return {
+    hostReordered: false,
+    rankings: scored,
+    awards: {
+      champion: scored[0] || null,
+      mostExpensive: mostExpensive ? { name: mostExpensive.name, teamId: mostExpensive.soldTo, price: mostExpensive.soldPrice } : null,
+      bestSteal: bestSteal ? { name: bestSteal.name, teamId: bestSteal.soldTo, price: bestSteal.soldPrice, ovr: bestSteal.ovr } : null,
+      bestPlaying12Team: bestPlaying12Team ? { teamId: bestPlaying12Team.teamId, score: bestPlaying12Team.playing12Rating } : null,
+      bestBenchTeam: bestBenchTeam ? { teamId: bestBenchTeam.teamId, score: bestBenchTeam.squadDepthRating } : null
+    }
+  };
+}
+
+function finalizeRatings(room) {
+  if (room.interval) clearInterval(room.interval);
+  if (room.botTimeout) clearTimeout(room.botTimeout);
+  if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+  // Auto-pick XI for any team that hasn't locked in yet
+  Object.values(room.teams).forEach(t => {
+    if (!t.xiLocked && t.squad.length > 0) {
+      const { xi, impactSubs } = pickBestXI(t.squad);
+      t.selectedXI = xi;
+      t.selectedImpactSubs = impactSubs;
+      t.xiLocked = true;
+    }
+  });
+  room.status = 'ENDED';
+  room.phase = 'IDLE';
+  room.currentPlayer = null;
+  room.ratingsPublished = false;
+  room.ratings = calculateTeamRatings(room);
+  pushSystemMsg(room, 'All Playing XIs locked! AI is evaluating squads, batting orders, and bowling phases to decide the final rankings...');
+  broadcastRoom(room);
+}
+
+function startSelectXI(room) {
+  // Cancel any remaining pending trades
+  room.trades.forEach(tr => { if (tr.status === 'PENDING') tr.status = 'EXPIRED'; });
+  let pendingHumans = 0;
+  Object.values(room.teams).forEach(t => {
+    if (t.squad.length === 0) {
+      t.xiLocked = true;
+      return;
+    }
+    if (t.isBot || !t.ownerSessionId) {
+      const { xi, impactSubs } = pickBestXI(t.squad);
+      t.selectedXI = xi;
+      t.selectedImpactSubs = impactSubs;
+      t.xiLocked = true;
+    } else {
+      t.xiLocked = false;
+      pendingHumans++;
+    }
+  });
+
+  if (pendingHumans === 0) {
+    finalizeRatings(room);
+    return;
+  }
+
+  room.status = 'SELECT_XI';
+  pushSystemMsg(room, 'Trade Window closed. Managers: select and lock in your Playing XII (11 + Impact Player).');
+  broadcastRoom(room);
+}
+
+function finishAuction(room) {
+  if (room.interval) clearInterval(room.interval);
+  if (room.botTimeout) clearTimeout(room.botTimeout);
+  if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+  room.currentPlayer = null;
+  room.phase = 'IDLE';
+  room.status = 'TRADE_WINDOW';
+  pushSystemMsg(room, 'Auction complete. Post-Auction Trade Window is now OPEN — swap players or buy with remaining purse before Playing XII & Ratings.');
+  broadcastRoom(room);
+}
+
+function validateAndExecuteTrade(room, tr, execute = false) {
+  const fromT = room.teams[tr.fromTeam];
+  const toT = room.teams[tr.toTeam];
+  if (!fromT || !toT || fromT.id === toT.id) return { ok: false, error: 'Invalid teams selected.' };
+
+  const offerP = tr.offerPlayerId ? fromT.squad.find(p => p.id === Number(tr.offerPlayerId)) : null;
+  const reqP = tr.requestPlayerId ? toT.squad.find(p => p.id === Number(tr.requestPlayerId)) : null;
+  const cash = Math.max(0, Math.round(Number(tr.cashLakhs) || 0)); // Cash paid by fromTeam -> toTeam
+
+  if (!reqP) return { ok: false, error: 'Select a target player to acquire.' };
+  if (!offerP && cash <= 0) return { ok: false, error: 'Offer either a player swap, cash from your purse, or both.' };
+  if (cash > fromT.purseLakhs) return { ok: false, error: `Insufficient purse (${fromT.id} only has ₹${(fromT.purseLakhs/100).toFixed(2)} Cr left).` };
+
+  const minReq = Math.max(18, room.settings.minSquad || 18);
+  const maxSq = room.settings.maxSquad || 25;
+  const maxOS = room.settings.maxOverseas || 8;
+
+  // Simulate post-trade squads
+  const newFromSq = fromT.squad.filter(p => !offerP || p.id !== offerP.id).concat(reqP);
+  const newToSq = toT.squad.filter(p => p.id !== reqP.id).concat(offerP ? [offerP] : []);
+
+  if (newFromSq.length > maxSq) return { ok: false, error: `${fromT.id} would exceed the ${maxSq}-player squad limit.` };
+  if (newToSq.length < minReq && newToSq.length < toT.squad.length) return { ok: false, error: `${toT.id} cannot drop below the mandatory ${minReq}-player minimum (offer a player swap instead of all-cash).` };
+  if (newFromSq.length < minReq && newFromSq.length < fromT.squad.length) return { ok: false, error: `${fromT.id} cannot drop below the mandatory ${minReq}-player minimum.` };
+
+  const fromOS = newFromSq.filter(p => p.overseas).length;
+  const toOS = newToSq.filter(p => p.overseas).length;
+  if (fromOS > maxOS) return { ok: false, error: `${fromT.id} would exceed the ${maxOS} Overseas limit.` };
+  if (toOS > maxOS) return { ok: false, error: `${toT.id} would exceed the ${maxOS} Overseas limit.` };
+
+  if (execute) {
+    fromT.squad = newFromSq;
+    toT.squad = newToSq;
+    fromT.purseLakhs -= cash;
+    toT.purseLakhs += cash;
+    tr.status = 'ACCEPTED';
+    const desc = offerP
+      ? `${fromT.id} traded ${offerP.name}${cash > 0 ? ` + ₹${(cash/100).toFixed(2)} Cr` : ''} to ${toT.id} for ${reqP.name}`
+      : `${fromT.id} bought ${reqP.name} from ${toT.id} for ₹${(cash/100).toFixed(2)} Cr (All-Cash Trade)`;
+    pushSystemMsg(room, `TRADE COMPLETED: ${desc}`);
+  }
+  return { ok: true, offerP, reqP, cash };
+}
+
+// ========================
+// SOCKET.IO HANDLERS
+// ========================
+io.on('connection', (socket) => {
+  let currentRoomCode = null;
+  let currentSessionId = null;
+  let lastBidTs = 0;
+  let lastChatTs = 0;
+
+  socket.on('room:create', ({ token, sessionId, name, settings }, cb) => {
+    const authUser = verifyToken(token);
+    if (!authUser) return cb?.({ ok: false, error: 'Please sign in first.' });
+    const sid = authUser.id;
+    const displayName = cleanName(name || authUser.name, 'Host');
+    const room = createRoomState(sid, socket.id, displayName, null, settings);
+    currentRoomCode = room.code;
+    currentSessionId = sid;
+    socket.join(room.code);
+    pushSystemMsg(room, `${displayName} opened Auction Room ${room.code}`);
+    cb?.({ ok: true, code: room.code, sessionId: sid, room: serializeRoom(room) });
+  });
+
+  socket.on('room:join', ({ token, code }, cb) => {
+    const authUser = verifyToken(token);
+    if (!authUser) return cb?.({ ok: false, error: 'Please sign in first.' });
+
+    const clean = String(code || '').trim().toUpperCase();
+    const room = rooms.get(clean);
+    if (!room) return cb?.({ ok: false, error: 'Room not found. Double-check the 6-character code.' });
+
+    if (room.cleanupTimeout) {
+      clearTimeout(room.cleanupTimeout);
+      room.cleanupTimeout = null;
+    }
+
+    const sid = authUser.id;
+    const displayName = cleanName(authUser.name, 'Manager');
+    currentRoomCode = room.code;
+    currentSessionId = sid;
+    socket.join(room.code);
+
+    const existing = room.participants[sid];
+    if (existing) {
+      if (existing.disconnectTimer) { clearTimeout(existing.disconnectTimer); existing.disconnectTimer = null; }
+      existing.socketId = socket.id;
+      existing.online = true;
+      existing.name = displayName;
+      if (existing.teamId && room.teams[existing.teamId]) {
+        const t = room.teams[existing.teamId];
+        t.ownerSessionId = sid;
+        t.ownerName = displayName;
+        t.online = true;
+        t.isBot = false;
+      }
+      pushSystemMsg(room, `${displayName} rejoined${existing.teamId ? ` (${existing.teamId})` : ''}`);
+      broadcastRoom(room);
+      return cb?.({ ok: true, code: room.code, sessionId: sid, room: serializeRoom(room), reconnected: true });
+    }
+
+    room.participants[sid] = {
+      sessionId: sid,
+      socketId: socket.id,
+      name: displayName,
+      teamId: null,
+      online: true,
+      disconnectTimer: null
+    };
+    pushSystemMsg(room, `${displayName} joined the room`);
+    broadcastRoom(room);
+    cb?.({ ok: true, code: room.code, sessionId: sid, room: serializeRoom(room), reconnected: false });
+  });
+
+
+  socket.on('trade:propose', ({ toTeamId, offerPlayerId, requestPlayerId, cashLakhs }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.status !== 'TRADE_WINDOW' || !currentSessionId) {
+      return cb?.({ ok: false, error: 'Trade Window is not open.' });
+    }
+    const fromTeamId = room.participants[currentSessionId]?.teamId;
+    if (!fromTeamId) return cb?.({ ok: false, error: 'Claim a franchise to propose trades.' });
+
+    const tr = {
+      id: 'tr_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+      fromTeam: fromTeamId,
+      toTeam: toTeamId,
+      offerPlayerId: offerPlayerId ? Number(offerPlayerId) : null,
+      requestPlayerId: requestPlayerId ? Number(requestPlayerId) : null,
+      cashLakhs: Math.max(0, Math.round(Number(cashLakhs) || 0)),
+      status: 'PENDING',
+      createdAt: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
+    };
+
+    const check = validateAndExecuteTrade(room, tr, false);
+    if (!check.ok) return cb?.(check);
+
+    tr.offerPlayerName = check.offerP ? check.offerP.name : null;
+    tr.requestPlayerName = check.reqP ? check.reqP.name : null;
+    room.trades.push(tr);
+
+    // If target team is an AI Bot, auto-evaluate fairness!
+    const targetTeam = room.teams[toTeamId];
+    if (targetTeam && targetTeam.isBot) {
+      const reqVal = (check.reqP.ovr * 25) + (check.reqP.soldPrice || 100);
+      const offVal = (check.offerP ? (check.offerP.ovr * 25) + (check.offerP.soldPrice || 100) : 0) + tr.cashLakhs;
+      if (offVal >= reqVal * 0.92) {
+        validateAndExecuteTrade(room, tr, true);
+        broadcastRoom(room);
+        return cb?.({ ok: true, autoAccepted: true });
+      } else {
+        tr.status = 'DECLINED';
+        pushSystemMsg(room, `${toTeamId} (AI) declined ${fromTeamId}'s trade offer for ${check.reqP.name} (offer too low)`);
+        broadcastRoom(room);
+        return cb?.({ ok: false, error: `${toTeamId} (AI) declined — offer higher OVR player or add cash.` });
+      }
+    }
+
+    pushSystemMsg(room, `${fromTeamId} sent a trade offer to ${toTeamId} for ${check.reqP.name}`);
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('trade:respond', ({ tradeId, accept }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.status !== 'TRADE_WINDOW' || !currentSessionId) return cb?.({ ok: false, error: 'Trade Window closed.' });
+    const myTeamId = room.participants[currentSessionId]?.teamId;
+    const tr = room.trades.find(t => t.id === tradeId && t.status === 'PENDING');
+    if (!tr) return cb?.({ ok: false, error: 'Trade offer no longer pending.' });
+
+    if (tr.fromTeam === myTeamId && !accept) {
+      tr.status = 'CANCELLED';
+      broadcastRoom(room);
+      return cb?.({ ok: true });
+    }
+    if (tr.toTeam !== myTeamId) return cb?.({ ok: false, error: 'Not authorized to respond to this trade.' });
+
+    if (!accept) {
+      tr.status = 'DECLINED';
+      pushSystemMsg(room, `${myTeamId} declined ${tr.fromTeam}'s trade offer for ${tr.requestPlayerName}`);
+      broadcastRoom(room);
+      return cb?.({ ok: true });
+    }
+
+    const res = validateAndExecuteTrade(room, tr, true);
+    if (!res.ok) return cb?.(res);
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:closeTrades', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.status !== 'TRADE_WINDOW') return;
+    startSelectXI(room);
+  });
+
+  socket.on('team:submitXI', ({ xiIds, impactSubIds, bowlingPlan }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.status !== 'SELECT_XI' || !currentSessionId) {
+      return cb?.({ ok: false, error: 'Playing XI selection is not active.' });
+    }
+    const teamId = room.participants[currentSessionId]?.teamId;
+    const team = teamId ? room.teams[teamId] : null;
+    if (!team) return cb?.({ ok: false, error: 'No franchise assigned.' });
+
+    const requiredCount = Math.min(11, team.squad.length);
+    const uniqueIds = Array.from(new Set((xiIds || []).map(Number)));
+    const chosen = uniqueIds.map(id => team.squad.find(p => p.id === id)).filter(Boolean);
+
+    if (chosen.length !== requiredCount) {
+      return cb?.({ ok: false, error: `Please select exactly ${requiredCount} players for your Starting XI.` });
+    }
+    const ovInXI = chosen.filter(p => p.overseas).length;
+    const indianAvail = team.squad.filter(p => !p.overseas).length;
+    const minPossibleOv = Math.max(0, requiredCount - indianAvail);
+    if (ovInXI > Math.max(4, minPossibleOv)) {
+      return cb?.({ ok: false, error: 'Maximum 4 Overseas players allowed in your Starting XI.' });
+    }
+
+    const reqImpact = Math.min(4, Math.max(0, team.squad.length - chosen.length));
+    const uniqueImpIds = Array.from(new Set((impactSubIds || []).map(Number))).filter(id => !uniqueIds.includes(id));
+    const chosenImp = uniqueImpIds.map(id => team.squad.find(p => p.id === id)).filter(Boolean);
+
+    if (chosenImp.length !== reqImpact) {
+      return cb?.({ ok: false, error: `Please select exactly ${reqImpact} Impact Players from your bench.` });
+    }
+    if (ovInXI >= 4 && chosenImp.some(p => p.overseas)) {
+      return cb?.({ ok: false, error: 'IPL Rule: Since your Starting XI already has 4 Overseas players, all 4 Impact Players must be Indian.' });
+    }
+
+    team.selectedXI = chosen;
+    team.selectedImpactSubs = chosenImp;
+    const matchPool = [...chosen, ...chosenImp];
+    const mapPhase = (ids) => Array.from(new Set((ids || []).map(Number)))
+      .map(id => matchPool.find(p => p.id === id))
+      .filter(Boolean)
+      .map(p => ({ id: p.id, name: p.name, role: p.role, ovr: p.ovr }));
+    const parsedPlan = {
+      powerplay: mapPhase(bowlingPlan?.powerplay),
+      middle: mapPhase(bowlingPlan?.middle),
+      death: mapPhase(bowlingPlan?.death)
+    };
+    team.bowlingPlan = (parsedPlan.powerplay.length || parsedPlan.middle.length || parsedPlan.death.length)
+      ? parsedPlan
+      : buildDefaultBowlingPlan(chosen, chosenImp);
+    team.xiLocked = true;
+    pushSystemMsg(room, `${team.id} (${team.ownerName}) locked in their Starting XI + ${chosenImp.length} Impact Players!`);
+
+    const allLocked = Object.values(room.teams).every(t => t.xiLocked || t.squad.length === 0 || !t.ownerSessionId);
+    if (allLocked) {
+      finalizeRatings(room);
+    } else {
+      broadcastRoom(room);
+    }
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:finalizeRatings', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.status !== 'SELECT_XI') return;
+    finalizeRatings(room);
+  });
+
+  socket.on('host:publishRatings', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.status !== 'ENDED' || !room.ratings) {
+      return cb?.({ ok: false, error: 'Host only — ratings must be generated first.' });
+    }
+    room.ratingsPublished = true;
+    pushSystemMsg(room, 'Official AI Franchise Power Rankings are now LIVE for all managers!');
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('team:claim', ({ teamId }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId) return cb?.({ ok: false, error: 'Not in a room' });
+    const team = room.teams[teamId];
+    if (!team) return cb?.({ ok: false, error: 'Invalid franchise' });
+    if (team.ownerSessionId && team.ownerSessionId !== currentSessionId) {
+      return cb?.({ ok: false, error: `${team.id} is already claimed by ${team.ownerName}` });
+    }
+    if (room.status !== 'LOBBY' && team.isBot) {
+      // Allow a late-joining human to take over an AI bot team mid-auction!
+      team.isBot = false;
+    }
+
+    const part = room.participants[currentSessionId];
+    if (part?.teamId && room.teams[part.teamId] && room.status === 'LOBBY') {
+      room.teams[part.teamId].ownerSessionId = null;
+      room.teams[part.teamId].ownerName = null;
+      room.teams[part.teamId].online = false;
+    } else if (part?.teamId && room.status !== 'LOBBY' && part.teamId !== teamId) {
+      return cb?.({ ok: false, error: 'Cannot switch franchises once the auction is live' });
+    }
+
+    team.ownerSessionId = currentSessionId;
+    team.ownerName = part?.name || 'Manager';
+    team.online = true;
+    team.isBot = false;
+    if (part) part.teamId = teamId;
+
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:start', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return cb?.({ ok: false, error: 'Host only' });
+    if (room.status !== 'LOBBY') return cb?.({ ok: false, error: 'Auction already started' });
+
+    const humanClaimed = Object.values(room.teams).filter(t => t.ownerSessionId).length;
+    if (humanClaimed === 0 && !room.settings.aiBots) {
+      return cb?.({ ok: false, error: 'Claim at least one franchise before starting!' });
+    }
+
+    Object.values(room.teams).forEach(t => {
+      if (!t.ownerSessionId && room.settings.aiBots) {
+        t.isBot = true;
+        t.ownerName = 'AI Bot';
+        t.online = true;
+      }
+    });
+
+    room.queue = buildQueue(room.settings.poolMode);
+    room.currentIndex = -1;
+    room.status = 'LIVE';
+    pushSystemMsg(room, `IPL Mega Auction is LIVE (${room.queue.length} players in pool)`);
+    startTimer(room);
+    loadNextPlayer(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:previewPostAuction', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return cb?.({ ok: false, error: 'Host only' });
+    if (room.status !== 'LOBBY') return cb?.({ ok: false, error: 'Preview mode can only be launched from the Lobby.' });
+
+    const part = room.participants[currentSessionId];
+    // Auto-assign a franchise to the Host if they haven't claimed one yet
+    if (part && !part.teamId) {
+      const openTeam = Object.values(room.teams).find(t => !t.ownerSessionId);
+      if (openTeam) {
+        openTeam.ownerSessionId = currentSessionId;
+        openTeam.ownerName = part.name || 'Host';
+        openTeam.online = true;
+        openTeam.isBot = false;
+        part.teamId = openTeam.id;
+      }
+    }
+
+    const teamList = Object.values(room.teams);
+    teamList.forEach(t => {
+      if (!t.ownerSessionId) {
+        t.isBot = true;
+        t.ownerName = 'AI Bot';
+        t.online = true;
+      }
+      t.squad = [];
+      t.purseLakhs = t.startingPurseLakhs;
+      t.selectedXI = [];
+      t.selectedImpactSubs = [];
+      t.bowlingPlan = { powerplay: [], middle: [], death: [] };
+      t.xiLocked = false;
+    });
+
+    // Build balanced 18-player demo squads from the 333-player pool
+    const pool = shuffleArray(PLAYERS);
+    const usedIds = new Set();
+    const minReq = Math.max(18, room.settings.minSquad || 18);
+    room.soldHistory = [];
+
+    const draftPlayer = (team, predicate) => {
+      const ovCount = team.squad.filter(p => p.overseas).length;
+      const idx = pool.findIndex(p => {
+        if (usedIds.has(p.id)) return false;
+        if (p.overseas && ovCount >= room.settings.maxOverseas) return false;
+        return predicate(p);
+      });
+      if (idx === -1) return false;
+      const p = pool[idx];
+      usedIds.add(p.id);
+      const slotsLeft = Math.max(0, minReq - team.squad.length - 1);
+      const maxSafe = Math.max(30, team.purseLakhs - slotsLeft * MIN_BASE_PRICE_LAKHS - 500);
+      let price = p.basePrice || 30;
+      if (p.ovr >= 92) price = Math.min(maxSafe, 1100 + (p.id % 5) * 100);
+      else if (p.ovr >= 88) price = Math.min(maxSafe, 600 + (p.id % 5) * 80);
+      else if (p.ovr >= 84) price = Math.min(maxSafe, 300 + (p.id % 4) * 50);
+      else price = Math.min(maxSafe, Math.max(30, 80 + (p.id % 4) * 25));
+      price = Math.max(30, Math.min(price, team.purseLakhs - slotsLeft * MIN_BASE_PRICE_LAKHS));
+      team.purseLakhs -= price;
+      const bought = { ...p, soldPrice: price, soldTo: team.id };
+      team.squad.push(bought);
+      room.soldHistory.push(bought);
+      return true;
+    };
+
+    // Draft core roles in snake rounds so every franchise gets a balanced 18-player roster
+    const roleRounds = [
+      'WK', 'BAT', 'BOWL', 'AR', 'BAT', 'BOWL',
+      'WK', 'AR', 'BOWL', 'BAT', 'BOWL', 'AR',
+      'BAT', 'BOWL', 'AR', 'BAT', 'BOWL', 'ANY'
+    ];
+    roleRounds.forEach((role, rIdx) => {
+      const order = rIdx % 2 === 0 ? teamList : [...teamList].reverse();
+      order.forEach(t => {
+        if (t.squad.length >= minReq) return;
+        const ok = role === 'ANY'
+          ? draftPlayer(t, () => true)
+          : draftPlayer(t, p => p.role === role);
+        if (!ok) draftPlayer(t, () => true);
+      });
+    });
+
+    room.isDemoMode = true;
+    room.trades = [];
+    room.ratings = null;
+    room.ratingsPublished = false;
+    room.status = 'TRADE_WINDOW';
+    room.phase = 'IDLE';
+    pushSystemMsg(room, 'Demo Preview launched! All 10 franchises have sample 18-player squads — test the Trade Window, Match Sheet (11 + 4 Impact), and AI Rankings.');
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:exitDemoToLobby', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return cb?.({ ok: false, error: 'Host only' });
+    if (!room.isDemoMode) return cb?.({ ok: false, error: 'Not in Demo Preview mode.' });
+
+    if (room.interval) clearInterval(room.interval);
+    if (room.botTimeout) clearTimeout(room.botTimeout);
+    if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+
+    Object.values(room.teams).forEach(t => {
+      if (t.isBot) {
+        t.isBot = false;
+        t.ownerName = null;
+        t.online = false;
+      }
+      t.squad = [];
+      t.purseLakhs = t.startingPurseLakhs;
+      t.selectedXI = [];
+      t.selectedImpactSubs = [];
+      t.bowlingPlan = { powerplay: [], middle: [], death: [] };
+      t.xiLocked = false;
+    });
+
+    room.isDemoMode = false;
+    room.status = 'LOBBY';
+    room.phase = 'IDLE';
+    room.queue = [];
+    room.currentIndex = -1;
+    room.currentPlayer = null;
+    room.soldHistory = [];
+    room.unsold = [];
+    room.trades = [];
+    room.ratings = null;
+    room.ratingsPublished = false;
+    pushSystemMsg(room, 'Exited Demo Preview — room reset to a fresh Lobby.');
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('auction:bid', ({ expectedBid } = {}, cb) => {
+    const now = Date.now();
+    if (now - lastBidTs < 250) return cb?.({ ok: false, reason: 'Slow down — bid already sent' });
+    lastBidTs = now;
+
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId) return cb?.({ ok: false, reason: 'Not in room' });
+    const teamId = room.participants[currentSessionId]?.teamId;
+    if (!teamId) return cb?.({ ok: false, reason: 'Claim a franchise to place bids' });
+    const res = placeBid(room, teamId, expectedBid, false);
+    cb?.(res);
+  });
+
+  socket.on('auction:withdraw', ({ mode } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId || room.status !== 'LIVE' || room.phase !== 'BIDDING' || !room.currentPlayer) {
+      return cb?.({ ok: false, error: 'Cannot withdraw right now.' });
+    }
+    const teamId = room.participants[currentSessionId]?.teamId;
+    if (!teamId) return cb?.({ ok: false, error: 'Only franchise managers can withdraw.' });
+    if (room.highestBidder === teamId) {
+      return cb?.({ ok: false, error: 'You hold the highest bid — you cannot withdraw while leading.' });
+    }
+
+    if (mode === 'temp') {
+      if (room.withdrawnTeams.includes(teamId)) {
+        return cb?.({ ok: false, error: 'Already permanently withdrawn from this player.' });
+      }
+      if (!room.tempWithdrawnTeams.includes(teamId)) {
+        room.tempWithdrawnTeams.push(teamId);
+        pushSystemMsg(room, `${teamId} temporarily withdrew on ${room.currentPlayer.name}`);
+      }
+      if (!checkAllManagersWithdrawn(room)) {
+        broadcastRoom(room);
+      }
+      return cb?.({ ok: true, mode: 'temp' });
+    }
+
+    // Permanent withdrawal for this player
+    room.tempWithdrawnTeams = room.tempWithdrawnTeams.filter(id => id !== teamId);
+    if (!room.withdrawnTeams.includes(teamId)) {
+      room.withdrawnTeams.push(teamId);
+      pushSystemMsg(room, `${teamId} permanently withdrew from ${room.currentPlayer.name}`);
+    }
+    if (!checkAllManagersWithdrawn(room)) {
+      broadcastRoom(room);
+    }
+    cb?.({ ok: true, mode: 'permanent' });
+  });
+
+  socket.on('auction:rejoinBid', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId || room.status !== 'LIVE' || room.phase !== 'BIDDING') {
+      return cb?.({ ok: false, error: 'Bidding is not active.' });
+    }
+    const teamId = room.participants[currentSessionId]?.teamId;
+    if (!teamId) return cb?.({ ok: false, error: 'No franchise assigned.' });
+    if (room.withdrawnTeams.includes(teamId)) {
+      return cb?.({ ok: false, error: 'You permanently withdrew from this player.' });
+    }
+    room.tempWithdrawnTeams = room.tempWithdrawnTeams.filter(id => id !== teamId);
+    pushSystemMsg(room, `${teamId} rejoined bidding on ${room.currentPlayer?.name || 'current player'}`);
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:undoBid', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.phase !== 'BIDDING') {
+      return cb?.({ ok: false, error: 'Cannot undo right now' });
+    }
+    if (room.bidHistory.length === 0) return cb?.({ ok: false, error: 'No bid to undo' });
+    if (room.botTimeout) clearTimeout(room.botTimeout);
+
+    const removed = room.bidHistory.pop();
+    const prev = room.bidHistory[room.bidHistory.length - 1];
+    room.highestBidder = prev ? prev.teamId : null;
+    room.currentBid = prev ? prev.amount : 0;
+    room.timeLeft = room.settings.timerSec;
+    pushSystemMsg(room, `Host undid ${removed.teamId}'s ₹${(removed.amount / 100).toFixed(2)} Cr bid`);
+    broadcastRoom(room);
+    scheduleBotBid(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:togglePause', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return;
+    if (room.status === 'LIVE') {
+      room.status = 'PAUSED';
+      if (room.botTimeout) clearTimeout(room.botTimeout);
+      pushSystemMsg(room, 'Auction paused by Host');
+    } else if (room.status === 'PAUSED') {
+      room.status = 'LIVE';
+      pushSystemMsg(room, 'Auction resumed by Host');
+      scheduleBotBid(room);
+    }
+    broadcastRoom(room);
+  });
+
+  socket.on('host:setTimer', ({ timerSec } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) {
+      return cb?.({ ok: false, error: 'Host only' });
+    }
+    const sec = Math.min(60, Math.max(5, Math.round(Number(timerSec) || 15)));
+    room.settings.timerSec = sec;
+    if (room.phase === 'BIDDING' && room.timeLeft > sec) {
+      room.timeLeft = sec;
+      io.to(room.code).emit('auction:tick', { timeLeft: room.timeLeft });
+    }
+    pushSystemMsg(room, `Host updated bid timer to ${sec}s.`);
+    broadcastRoom(room);
+    cb?.({ ok: true, timerSec: sec });
+  });
+
+  socket.on('host:skip', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || !room.currentPlayer || room.phase !== 'BIDDING') return;
+    finalizeCurrentPlayer(room);
+  });
+
+  socket.on('host:jumpSet', ({ setNum }) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return;
+    const idx = room.queue.findIndex((p, i) => i > room.currentIndex && p.set === Number(setNum));
+    if (idx !== -1) {
+      if (room.botTimeout) clearTimeout(room.botTimeout);
+      if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+      room.currentIndex = idx - 1;
+      pushSystemMsg(room, `Host jumped to ${SET_NAMES[Number(setNum)] || 'Set ' + setNum}`);
+      loadNextPlayer(room);
+    }
+  });
+
+  socket.on('host:accelerated', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return cb?.({ ok: false, error: 'Host only' });
+    if (room.unsold.length === 0) return cb?.({ ok: false, error: 'No unsold players available for Accelerated Round yet.' });
+    openAcceleratedNominations(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('accel:nominate', ({ playerIds }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.status !== 'ACCEL_NOMINATE' || !currentSessionId) {
+      return cb?.({ ok: false, error: 'Accelerated nominations are not open.' });
+    }
+    const teamId = room.participants[currentSessionId]?.teamId;
+    if (!teamId) return cb?.({ ok: false, error: 'Claim a franchise to nominate players.' });
+
+    const unsoldIds = new Set(room.unsold.map(p => p.id));
+    const uniqueIds = Array.from(new Set((playerIds || []).map(Number))).filter(id => unsoldIds.has(id));
+    if (uniqueIds.length > 10) {
+      return cb?.({ ok: false, error: 'Maximum 10 nominations allowed per franchise.' });
+    }
+    room.accelNominations[teamId] = uniqueIds;
+    room.accelSubmitted[teamId] = true;
+    pushSystemMsg(room, `${teamId} nominated ${uniqueIds.length} player(s) for the Accelerated Round.`);
+    broadcastRoom(room);
+    cb?.({ ok: true, count: uniqueIds.length });
+  });
+
+  socket.on('host:startAccelerated', ({ includeAllIfEmpty } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.status !== 'ACCEL_NOMINATE') {
+      return cb?.({ ok: false, error: 'Not in Accelerated Nomination phase.' });
+    }
+    const nominatedIdSet = new Set();
+    Object.values(room.accelNominations || {}).forEach(arr => {
+      (arr || []).forEach(id => nominatedIdSet.add(Number(id)));
+    });
+
+    let selectedList = room.unsold.filter(p => nominatedIdSet.has(p.id));
+    if (selectedList.length === 0) {
+      if (includeAllIfEmpty) {
+        selectedList = room.unsold.slice();
+      } else {
+        return cb?.({ ok: false, error: 'No players nominated yet! Have managers nominate up to 10 players each.' });
+      }
+    }
+
+    const selectedIds = new Set(selectedList.map(p => p.id));
+    room.unsold = room.unsold.filter(p => !selectedIds.has(p.id));
+    room.queue = shuffleArray(selectedList);
+    room.currentIndex = -1;
+    room.isAccelerated = true;
+    room.status = 'LIVE';
+    room.accelNominations = {};
+    room.accelSubmitted = {};
+    pushSystemMsg(room, `Accelerated Round LIVE with ${room.queue.length} nominated player(s)!`);
+    startTimer(room);
+    loadNextPlayer(room);
+    cb?.({ ok: true, count: room.queue.length });
+  });
+
+  socket.on('host:undoAccelerated', (_, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) {
+      return cb?.({ ok: false, error: 'Host only' });
+    }
+    const snap = room.preAccelSnapshot;
+    if (!snap) {
+      return cb?.({ ok: false, error: 'No previous auction state available to restore.' });
+    }
+    if (room.interval) clearInterval(room.interval);
+    if (room.botTimeout) clearTimeout(room.botTimeout);
+    if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+
+    room.status = snap.status === 'PAUSED' ? 'PAUSED' : 'LIVE';
+    room.phase = snap.currentPlayer ? 'BIDDING' : 'IDLE';
+    room.queue = snap.queue.slice();
+    room.currentIndex = snap.currentIndex;
+    room.currentPlayer = snap.currentPlayer;
+    room.currentBid = snap.currentBid;
+    room.highestBidder = snap.highestBidder;
+    room.bidHistory = snap.bidHistory.slice();
+    room.timeLeft = snap.timeLeft || room.settings.timerSec;
+    room.unsold = snap.unsold.slice();
+    room.isAccelerated = snap.isAccelerated;
+    room.withdrawnTeams = snap.withdrawnTeams.slice();
+    room.tempWithdrawnTeams = snap.tempWithdrawnTeams.slice();
+    room.accelNominations = {};
+    room.accelSubmitted = {};
+    room.preAccelSnapshot = null;
+
+    pushSystemMsg(room, `Host cancelled Accelerated Round and restored the auction to ${room.currentPlayer ? room.currentPlayer.name : 'the previous state'}.`);
+    startTimer(room);
+    if (!room.currentPlayer && room.status === 'LIVE') {
+      loadNextPlayer(room);
+    } else {
+      broadcastRoom(room);
+      if (room.status === 'LIVE') scheduleBotBid(room);
+    }
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:reorderRankings', ({ teamId, direction, reset } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId || room.status !== 'ENDED' || !room.ratings) {
+      return cb?.({ ok: false, error: 'Only the Host can adjust final rankings after the auction ends.' });
+    }
+    const list = room.ratings.rankings;
+    if (reset) {
+      list.sort((a, b) => (a.origAiRank || a.rank) - (b.origAiRank || b.rank));
+      list.forEach((t, i) => {
+        t.rank = i + 1;
+        t.aiRank = i + 1;
+        t.overall = t.origOverall ?? t.overall;
+        t.grade = t.origGrade ?? t.grade;
+        t.playing12Rating = t.origPlaying12Rating ?? t.playing12Rating;
+        t.playing12Grade = scoreToGradeGlobal(t.playing12Rating);
+        t.squadDepthRating = t.origSquadDepthRating ?? t.squadDepthRating;
+        t.squadGrade = scoreToGradeGlobal(t.squadDepthRating);
+        if (t.origMetrics) t.metrics = { ...t.origMetrics };
+        buildStrengthsAndGaps(t);
+      });
+      [...list].sort((a, b) => b.playing12Rating - a.playing12Rating).forEach((t, i) => { t.playing12Rank = i + 1; });
+      [...list].sort((a, b) => b.squadDepthRating - a.squadDepthRating).forEach((t, i) => { t.squadRank = i + 1; });
+      list.forEach((t, i) => {
+        t.aiExplanation = buildAIExplanation(t, i + 1, list.length, list[i - 1] || null, list[i + 1] || null);
+      });
+      room.ratings.hostReordered = false;
+      if (room.ratings.awards) {
+        const bestP12 = [...list].sort((a, b) => b.playing12Rating - a.playing12Rating)[0];
+        const bestSq = [...list].sort((a, b) => b.squadDepthRating - a.squadDepthRating)[0];
+        room.ratings.awards.champion = list[0] || null;
+        room.ratings.awards.bestPlaying12Team = bestP12 ? { teamId: bestP12.teamId, score: bestP12.playing12Rating } : null;
+        room.ratings.awards.bestBenchTeam = bestSq ? { teamId: bestSq.teamId, score: bestSq.squadDepthRating } : null;
+      }
+      broadcastRoom(room);
+      return cb?.({ ok: true });
+    }
+
+    const idx = list.findIndex(t => t.teamId === teamId);
+    if (idx === -1) return cb?.({ ok: false, error: 'Team not found.' });
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= list.length) {
+      return cb?.({ ok: false, error: 'Cannot move team further in that direction.' });
+    }
+
+    const [moved] = list.splice(idx, 1);
+    list.splice(targetIdx, 0, moved);
+    recalculateReorderedScores(list);
+    room.ratings.hostReordered = list.some((t, i) => (t.origAiRank || i + 1) !== i + 1);
+    if (room.ratings.awards) {
+      const bestP12 = [...list].sort((a, b) => b.playing12Rating - a.playing12Rating)[0];
+      const bestSq = [...list].sort((a, b) => b.squadDepthRating - a.squadDepthRating)[0];
+      room.ratings.awards.champion = list[0] || null;
+      room.ratings.awards.bestPlaying12Team = bestP12 ? { teamId: bestP12.teamId, score: bestP12.playing12Rating } : null;
+      room.ratings.awards.bestBenchTeam = bestSq ? { teamId: bestSq.teamId, score: bestSq.squadDepthRating } : null;
+    }
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:finish', ({ force } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) return cb?.({ ok: false, error: 'Host only' });
+    const minReq = Math.max(18, room.settings.minSquad || 18);
+    const shortTeams = getShortTeams(room);
+    if (shortTeams.length > 0 && !force) {
+      const summary = shortTeams.slice(0, 5).map(t => `${t.id} (${t.squad.length}/${minReq})`).join(', ') +
+        (shortTeams.length > 5 ? ` +${shortTeams.length - 5} more` : '');
+      return cb?.({
+        ok: false,
+        canForce: true,
+        error: `Some teams have fewer than ${minReq} players: ${summary}.`
+      });
+    }
+    if (shortTeams.length > 0 && force) {
+      pushSystemMsg(room, 'Host ended the auction early and opened the Post-Auction Trade Window.');
+    }
+    finishAuction(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('host:releaseTeam', ({ teamId } = {}, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || room.hostSessionId !== currentSessionId) {
+      return cb?.({ ok: false, error: 'Host only' });
+    }
+    const team = room.teams[teamId];
+    if (!team) return cb?.({ ok: false, error: 'Invalid franchise.' });
+    if (!team.ownerSessionId) {
+      return cb?.({ ok: false, error: `${team.id} is already open.` });
+    }
+    if (team.online && !team.isBot) {
+      return cb?.({ ok: false, error: `${team.id} manager (${team.ownerName}) is currently online.` });
+    }
+
+    const oldSid = team.ownerSessionId;
+    const oldName = team.ownerName || 'Offline Manager';
+    if (room.participants[oldSid] && room.participants[oldSid].teamId === team.id) {
+      room.participants[oldSid].teamId = null;
+    }
+
+    team.ownerSessionId = null;
+    team.ownerName = null;
+    team.online = false;
+    team.isBot = false;
+
+    pushSystemMsg(room, `Host released ${team.id} (was ${oldName}) — franchise is now OPEN for any manager to claim!`);
+    broadcastRoom(room);
+    cb?.({ ok: true, teamId: team.id });
+  });
+
+  socket.on('chat:send', ({ message }) => {
+    const now = Date.now();
+    if (now - lastChatTs < 500) return;
+    lastChatTs = now;
+
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId) return;
+    const text = String(message || '').trim().slice(0, 240);
+    if (!text) return;
+    const p = room.participants[currentSessionId];
+    room.chat.push({
+      system: false,
+      sender: p?.name || 'Manager',
+      teamId: p?.teamId || 'SPEC',
+      text,
+      time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
+    });
+    broadcastRoom(room);
+  });
+
+
+  socket.on('room:leave', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId) return;
+    const part = room.participants[currentSessionId];
+    if (part && part.socketId === socket.id) {
+      part.online = false;
+      if (part.teamId && room.teams[part.teamId]) {
+        room.teams[part.teamId].online = false;
+      }
+      socket.leave(room.code);
+      pushSystemMsg(room, `${part.name} went offline`);
+      broadcastRoom(room);
+    }
+    currentRoomCode = null;
+  });
+
+  socket.on('disconnect', () => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !currentSessionId) return;
+    const part = room.participants[currentSessionId];
+    if (!part || part.socketId !== socket.id) return;
+
+    part.online = false;
+    if (part.teamId && room.teams[part.teamId]) {
+      room.teams[part.teamId].online = false;
+    }
+    broadcastRoom(room);
+
+    // 60-second grace period before AI auto-fill or host handoff
+    part.disconnectTimer = setTimeout(() => {
+      if (part.online) return;
+      if (part.teamId && room.teams[part.teamId] && room.teams[part.teamId].ownerSessionId === currentSessionId) {
+        if (room.status === 'LIVE' && room.settings.aiBots) {
+          room.teams[part.teamId].isBot = true;
+          room.teams[part.teamId].ownerName = `${part.name} (AI Standby)`;
+          pushSystemMsg(room, `AI Standby activated for ${part.teamId} while ${part.name} is offline`);
+        }
+      }
+      if (room.hostSessionId === currentSessionId) {
+        const nextOnline = Object.values(room.participants).find(p => p.online);
+        if (nextOnline) {
+          room.hostSessionId = nextOnline.sessionId;
+          pushSystemMsg(room, `Host controls transferred to ${nextOnline.name}`);
+        }
+      }
+      broadcastRoom(room);
+    }, DISCONNECT_GRACE_MS);
+
+    // Clean up completely empty rooms after 15 minutes
+    const anyOnline = Object.values(room.participants).some(p => p.online);
+    if (!anyOnline) {
+      room.cleanupTimeout = setTimeout(() => {
+        const stillEmpty = !Object.values(room.participants).some(p => p.online);
+        if (stillEmpty) {
+          if (room.interval) clearInterval(room.interval);
+          if (room.botTimeout) clearTimeout(room.botTimeout);
+          if (room.transitionTimeout) clearTimeout(room.transitionTimeout);
+          rooms.delete(room.code);
+        }
+      }, 15 * 60 * 1000);
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`IPL Studio running on http://localhost:${PORT}/room`);
+});
