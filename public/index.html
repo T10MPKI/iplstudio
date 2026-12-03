@@ -1,46 +1,41 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#ffffff" id="metaThemeColor" />
+  <meta name="theme-color" content="#0b0b0c" id="metaThemeColor" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>iplstudio — the IPL 2027 mega auction, with friends</title>
   <meta name="description" content="Host a live IPL 2027 mega auction with up to nine friends: 344 players, official bid slabs, trades, match sheets and AI-scored final standings." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' fill='%23141414'/%3E%3Ccircle cx='24' cy='20' r='11' fill='%23F9CD05'/%3E%3Crect x='21.5' y='30' width='5' height='13' fill='%23d8ad7e'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%230b0b0c'/%3E%3Ccircle cx='24' cy='20' r='11' fill='%23d4ff3a'/%3E%3Crect x='21.5' y='30' width='5' height='13' rx='2' fill='%23d4ff3a'/%3E%3C/svg%3E" />
+  <script>
+    /* Floodlights is a dark-first design: default to dark unless the visitor chose light. */
+    try { if (!localStorage.getItem('ipl_auction_theme')) localStorage.setItem('ipl_auction_theme', 'dark'); } catch (e) {}
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Sora:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/style.css?v=1.0" />
-  <link rel="stylesheet" href="/site.css?v=1.0" />
+  <link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;700;800;900&family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css?v=2.0" />
+  <link rel="stylesheet" href="/site.css?v=2.0" />
   <script src="/socket.io/socket.io.js"></script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body class="on-home">
-  <!-- Announcement marquee (home only) -->
-  <div class="announce" aria-hidden="true">
-    <div class="announce-track" id="announceTrack">
-      <span class="ann-item">The IPL 2027 mega auction is open</span><span class="ann-dot">&bull;</span>
-      <span class="ann-item">344 players in the register</span><span class="ann-dot">&bull;</span>
-      <span class="ann-item">Free to play with up to nine friends</span><span class="ann-dot">&bull;</span>
-      <span class="ann-item">Official bid slabs, trades and match sheets</span><span class="ann-dot">&bull;</span>
-    </div>
-  </div>
+  <div class="grain" aria-hidden="true"></div>
 
   <!-- Navigation -->
   <header class="topbar" id="topbar">
     <div class="topbar-inner">
       <div class="nav-side nav-left">
-        <button type="button" id="btnMenu" class="icon-btn" aria-label="Open menu" aria-expanded="false" aria-controls="menuDrawer">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M3 7h18M3 12h18M3 17h18"/></svg>
-        </button>
-        <button type="button" id="btnRules" class="nav-text-btn">Rules</button>
-        <button type="button" id="btnRegister" class="nav-text-btn">Players</button>
+        <a href="/" class="wordmark brand" aria-label="iplstudio home"><span class="wm-dot" aria-hidden="true"></span>iplstudio</a>
+        <nav class="nav-links" aria-label="Primary">
+          <button type="button" id="btnRules" class="nav-text-btn">Rules</button>
+          <button type="button" id="btnRegister" class="nav-text-btn">Players</button>
+          <a class="nav-text-btn home-only-link" href="#how">How it works</a>
+        </nav>
       </div>
-
-      <a href="/" class="wordmark brand" aria-label="iplstudio home">iplstudio</a>
 
       <div class="nav-side nav-right top-actions">
         <div id="connBadge" class="conn-pill online" title="Server status">
@@ -65,6 +60,10 @@
         <button id="btnSound" class="icon-btn" title="Sound on or off" aria-label="Sound on or off">
           <svg class="ico" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
         </button>
+        <a href="#seat" class="btn btn-primary btn-sm nav-cta home-only-link signed-out-only">Play free</a>
+        <button type="button" id="btnMenu" class="icon-btn menu-btn" aria-label="Open menu" aria-expanded="false" aria-controls="menuDrawer">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M4 8h16M4 16h16"/></svg>
+        </button>
       </div>
     </div>
   </header>
@@ -73,17 +72,18 @@
   <div id="menuScrim" class="drawer-scrim hidden"></div>
   <aside id="menuDrawer" class="drawer" aria-hidden="true" aria-label="Menu">
     <div class="drawer-head">
-      <span class="wordmark wordmark-sm">iplstudio</span>
+      <span class="wordmark wordmark-sm"><span class="wm-dot" aria-hidden="true"></span>iplstudio</span>
       <button type="button" id="btnMenuClose" class="btn-close" aria-label="Close menu">&times;</button>
     </div>
     <nav class="drawer-links">
-      <a class="drawer-link home-only-link" href="#seat">Play <span class="arrow">&rarr;</span></a>
-      <a class="drawer-link home-only-link" href="#franchises">Franchises <span class="arrow">&rarr;</span></a>
-      <a class="drawer-link home-only-link" href="#players">Players <span class="arrow">&rarr;</span></a>
-      <a class="drawer-link home-only-link signed-in-link" href="#trophies">Trophy table <span class="arrow">&rarr;</span></a>
-      <a class="drawer-link home-only-link signed-in-link" href="#stats">Stats centre <span class="arrow">&rarr;</span></a>
-      <button type="button" class="drawer-link" data-open-rules>Rulebook <span class="arrow">&rarr;</span></button>
-      <button type="button" class="drawer-link" data-open-register>Full player register <span class="arrow">&rarr;</span></button>
+      <a class="drawer-link home-only-link" href="#seat"><span class="dl-num">01</span>Play</a>
+      <a class="drawer-link home-only-link" href="#how"><span class="dl-num">02</span>How it works</a>
+      <a class="drawer-link home-only-link" href="#franchises"><span class="dl-num">03</span>Franchises</a>
+      <a class="drawer-link home-only-link" href="#players"><span class="dl-num">04</span>Players</a>
+      <a class="drawer-link home-only-link signed-in-link" href="#trophies"><span class="dl-num">05</span>Trophy table</a>
+      <a class="drawer-link home-only-link signed-in-link" href="#stats"><span class="dl-num">06</span>Stats centre</a>
+      <button type="button" class="drawer-link" data-open-rules><span class="dl-num">&rarr;</span>Rulebook</button>
+      <button type="button" class="drawer-link" data-open-register><span class="dl-num">&rarr;</span>Full player register</button>
     </nav>
     <div class="drawer-foot">
       <button type="button" class="link-btn" data-open-terms>Terms &amp; fair play</button>
@@ -108,27 +108,64 @@
     </div>
   </section>
 
-  <!-- HOME: hero (signed out and signed in, before a room) -->
-  <section class="home hero" aria-label="Welcome">
-    <div class="hero-copy">
-      <p class="mono-eyebrow">Mega auction &middot; IPL 2027</p>
-      <h1 class="hero-title">Raise the paddle.</h1>
-      <p class="hero-sub">Ten franchises. 344 players. One live room with your friends, a ticking bid clock and nothing held back.</p>
-      <a href="#seat" class="btn btn-primary btn-square">Take your seat</a>
+  <!-- HOME · HERO -->
+  <section class="home hero" aria-labelledby="heroTitle">
+    <div class="floodlights" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <p class="kicker reveal"><span class="live-dot"></span>IPL 2027 &middot; Mega auction &middot; Live with friends</p>
+        <h1 class="hero-title" id="heroTitle">
+          <span class="ht-line reveal"><span>Every</span></span>
+          <span class="ht-line reveal"><span>lakh</span></span>
+          <span class="ht-line reveal accent-line"><span>counts.</span></span>
+        </h1>
+        <p class="hero-sub reveal">Ten franchises. 344 players. One room, a ticking clock and a purse that never stretches quite far enough. Bid it like the real thing.</p>
+        <div class="hero-ctas reveal">
+          <a href="#seat" class="btn btn-primary btn-xl">Take your seat <span class="btn-arrow" aria-hidden="true">&rarr;</span></a>
+          <a href="#how" class="btn btn-ghost btn-xl">See how it works</a>
+        </div>
+      </div>
+
+      <!-- Live lot: a self-running mock auction using the real register and slab rules -->
+      <div class="lot reveal" id="heroLot" aria-label="Example lot being auctioned">
+        <div class="lot-top">
+          <span class="lot-live"><span class="live-dot"></span>On the block</span>
+          <span class="lot-no mono" id="lotNo">Lot 001</span>
+        </div>
+        <div class="lot-player">
+          <div class="lot-ovr"><strong id="lotOvr">96</strong><small>OVR</small></div>
+          <div class="lot-id">
+            <p class="lot-role" id="lotRole">Batter &middot; India</p>
+            <h2 class="lot-name" id="lotName">Virat Kohli</h2>
+          </div>
+        </div>
+        <div class="lot-bid">
+          <div>
+            <span class="lot-lbl">Current bid</span>
+            <strong class="lot-amount mono" id="lotBid">&#8377;2.00 Cr</strong>
+            <span class="lot-by" id="lotBy">Opening bid</span>
+          </div>
+          <div class="lot-clock">
+            <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="21" class="ring-bg"/><circle cx="24" cy="24" r="21" class="ring-fg" id="lotRing"/></svg>
+            <span class="mono" id="lotTime">5</span>
+          </div>
+        </div>
+        <div class="lot-feed" id="lotFeed"></div>
+        <div class="lot-stamp" id="lotStamp" aria-hidden="true"><span>Sold</span><small id="lotStampTo">to MI</small></div>
+      </div>
     </div>
-    <div class="hero-art" aria-hidden="true">
-      <div class="paddle p1" style="--c:#F9CD05;--t:#111"><div class="paddle-head"><span class="paddle-team">CSK</span><span class="paddle-num">07</span></div><div class="paddle-grip"></div></div>
-      <div class="paddle p2" style="--c:#004BA0;--t:#fff"><div class="paddle-head"><span class="paddle-team">MI</span><span class="paddle-num">45</span></div><div class="paddle-grip"></div></div>
-      <div class="paddle p3" style="--c:#D81B2A;--t:#fff"><div class="paddle-head"><span class="paddle-team">RCB</span><span class="paddle-num">18</span></div><div class="paddle-grip"></div></div>
-      <div class="paddle p4" style="--c:#3A225D;--t:#F9CD05"><div class="paddle-head"><span class="paddle-team">KKR</span><span class="paddle-num">12</span></div><div class="paddle-grip"></div></div>
-      <div class="paddle p5" style="--c:#F26522;--t:#111"><div class="paddle-head"><span class="paddle-team">SRH</span><span class="paddle-num">30</span></div><div class="paddle-grip"></div></div>
-      <div class="paddle p6" style="--c:#EA1A85;--t:#fff"><div class="paddle-head"><span class="paddle-team">RR</span><span class="paddle-num">99</span></div><div class="paddle-grip"></div></div>
-    </div>
+
+    <dl class="hero-stats">
+      <div class="reveal"><dt>Players</dt><dd class="mono" data-count="344">344</dd></div>
+      <div class="reveal"><dt>Franchises</dt><dd class="mono" data-count="10">10</dd></div>
+      <div class="reveal"><dt>Purse</dt><dd class="mono">&#8377;<span data-count="120">120</span> Cr</dd></div>
+      <div class="reveal"><dt>Bid slabs</dt><dd class="mono" data-count="4">4</dd></div>
+    </dl>
   </section>
 
-  <div class="home band" aria-hidden="true">
-    <div class="band-track" id="bandTrack">
-      <span>Live bid clock</span><span>Official increment slabs</span><span>&#8377;30L reserve guard</span><span>Max 8 overseas</span><span>Accelerated round</span><span>Trade desk</span><span>Match sheet 11 + 4 + C</span><span>AI-scored standings</span>
+  <div class="home ticker-band" aria-hidden="true">
+    <div class="tb-track" id="bandTrack">
+      <span style="--c:#F9CD05">CSK</span><span style="--c:#2F7DE1">MI</span><span style="--c:#E8313F">RCB</span><span style="--c:#8D6BD1">KKR</span><span style="--c:#F26522">SRH</span><span style="--c:#EA1A85">RR</span><span style="--c:#2BA3E8">DC</span><span style="--c:#E8313F">PBKS</span><span style="--c:#D4AF37">GT</span><span style="--c:#3D8BFF">LSG</span>
     </div>
   </div>
 
@@ -136,18 +173,18 @@
   <main id="viewAuth" class="seat section" aria-labelledby="seatTitleAuth">
     <span id="seat" class="anchor"></span>
     <div class="seat-grid">
-      <div class="seat-intro">
-        <p class="mono-eyebrow">Your seat at the table</p>
-        <h2 class="seat-title" id="seatTitleAuth">Sign in to bid.</h2>
-        <p class="muted">An account keeps your manager profile, your franchises and any multi-day auction you&rsquo;re part of, on every device.</p>
-        <ul class="tick-list">
-          <li>Host a room and share a six-character code</li>
-          <li>Claim a franchise; open teams are run by AI managers</li>
-          <li>Trade after the gavel, set your match sheet, get ranked</li>
-        </ul>
+      <div class="seat-intro reveal">
+        <p class="kicker">Your seat at the table</p>
+        <h2 class="display-2" id="seatTitleAuth">Grab a <em>paddle.</em></h2>
+        <p class="lede">An account keeps your manager profile, your franchises and any multi-day auction you&rsquo;re in, on every device.</p>
+        <ol class="num-list">
+          <li><span>01</span>Host a room and share a six-character code</li>
+          <li><span>02</span>Claim a franchise; AI managers run the rest</li>
+          <li><span>03</span>Trade after the gavel, set your XI, get ranked</li>
+        </ol>
       </div>
 
-      <div class="panel auth-card">
+      <div class="glass-card auth-card reveal">
         <div class="segmented-control auth-tabs">
           <button type="button" id="tabSignIn" class="seg-btn active">Sign in</button>
           <button type="button" id="tabSignUp" class="seg-btn">Create account</button>
@@ -180,8 +217,8 @@
 
         <div id="googleBtnWrap" class="google-btn-wrap">
           <div id="googleBtnOfficial"></div>
-          <button type="button" id="btnGoogleFallback" class="btn btn-outline btn-full google-fallback-btn">
-            <svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+          <button type="button" id="btnGoogleFallback" class="btn btn-ghost btn-full google-fallback-btn">
+            <svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.430 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.570-.15-3.090-.38-4.550H24v9.020h12.940c-.58 2.960-2.260 5.480-4.780 7.180l7.730 6c4.510-4.180 7.090-10.360 7.090-17.650z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
             <span>Continue with Google</span>
           </button>
           <p class="tiny muted">New Google accounts are asked to accept the <button type="button" class="link-btn tiny" data-open-terms>terms</button> on first sign-in.</p>
@@ -201,32 +238,37 @@
       </div>
     </div>
 
-    <!-- Manager strip -->
     <section class="home-stadium-banner manager-strip">
+      <div class="floodlights floodlights-soft" aria-hidden="true"><span></span><span></span></div>
       <div id="homeManagerCard" class="home-manager-inline">
         <div id="homeMgrAvatar" class="mgr-avatar-lg">M</div>
         <div class="hmc-info">
-          <span class="mono-eyebrow">Signed in as</span>
+          <span class="kicker">Welcome back, manager</span>
           <strong id="homeMgrName">Manager</strong>
           <p id="homeMgrTagline" class="tiny muted">Add a strategy line and photo for the final standings</p>
         </div>
-        <span id="homeMgrFav" class="hmc-fav-chip">No favourite franchise</span>
-        <button type="button" id="btnHomeEditProfile" class="btn btn-outline btn-sm">Edit profile</button>
+        <div class="hmc-actions">
+          <span id="homeMgrFav" class="hmc-fav-chip">No favourite franchise</span>
+          <button type="button" id="btnHomeEditProfile" class="btn btn-ghost btn-sm">Edit profile</button>
+        </div>
       </div>
     </section>
 
-    <!-- Host / Join -->
     <section class="launch-studio-band">
       <div class="mobile-play-seg segmented-control" id="mobilePlaySeg">
         <button type="button" class="seg-btn active" data-mplay="host">Host a room</button>
         <button type="button" class="seg-btn" data-mplay="join">Join a room</button>
       </div>
 
-      <div class="launch-split seat-grid">
-        <div class="launch-pane launch-host-pane panel">
-          <p class="mono-eyebrow">Host</p>
-          <h3 class="panel-title">Open a new room</h3>
-          <p class="muted">You&rsquo;ll get a six-character code to share. All 344 players are unlocked.</p>
+      <div class="launch-split">
+        <div class="launch-pane launch-host-pane glass-card">
+          <div class="pane-head">
+            <span class="pane-num mono">A</span>
+            <div>
+              <h3 class="pane-title">Host a room</h3>
+              <p class="muted">You get a six-character code to share. All 344 players unlocked.</p>
+            </div>
+          </div>
 
           <div class="form-row">
             <div class="form-group">
@@ -271,37 +313,40 @@
               </label>
             </div>
           </div>
-          <button id="btnCreateRoom" class="btn btn-primary btn-lg btn-full">Create room</button>
+          <button id="btnCreateRoom" class="btn btn-primary btn-lg btn-full">Create room <span class="btn-arrow" aria-hidden="true">&rarr;</span></button>
         </div>
 
-        <div class="launch-pane launch-join-pane panel panel-beige">
-          <p class="mono-eyebrow">Join or resume</p>
-          <h3 class="panel-title">Enter a room code</h3>
-          <p class="muted">Join a friend&rsquo;s live room, or pick up a paused multi-day auction with the same code.</p>
+        <div class="launch-pane launch-join-pane glass-card">
+          <div class="pane-head">
+            <span class="pane-num mono">B</span>
+            <div>
+              <h3 class="pane-title">Join or resume</h3>
+              <p class="muted">Jump into a friend&rsquo;s room, or pick up a paused multi-day auction.</p>
+            </div>
+          </div>
           <div class="form-group">
             <label for="joinCode">Room code</label>
             <input id="joinCode" type="text" placeholder="X7K9P2" maxlength="6" class="code-input" autocomplete="off" />
           </div>
-          <button id="btnJoinRoom" class="btn btn-primary btn-lg btn-full">Join room</button>
+          <button id="btnJoinRoom" class="btn btn-light btn-lg btn-full">Join room</button>
           <p id="landingError" class="error-text"></p>
 
-          <ol class="steps quick-rules-open">
-            <li><strong>Bid slabs</strong> +5L under &#8377;1 Cr, +10L to &#8377;2 Cr, +20L to &#8377;5 Cr, +25L above.</li>
-            <li><strong>Squad</strong> 18&ndash;25 players, max 8 overseas (4 in the XI), &#8377;30L held per open slot.</li>
-            <li><strong>After the gavel</strong> trade desk, then match sheet (11 + 4 + C), then AI standings.</li>
-          </ol>
-          <button type="button" class="mono-link" data-open-rules>Read the full rulebook</button>
+          <ul class="mini-rules quick-rules-open">
+            <li><strong>Slabs</strong><span>+5L &rarr; +10L &rarr; +20L &rarr; +25L</span></li>
+            <li><strong>Squad</strong><span>18&ndash;25, max 8 overseas</span></li>
+            <li><strong>Reserve</strong><span>&#8377;30L per open slot</span></li>
+          </ul>
+          <button type="button" class="text-link" data-open-rules>Read the full rulebook &rarr;</button>
         </div>
       </div>
     </section>
 
-    <!-- Trophy table -->
     <section class="home-sec-trophies sub-section">
       <span id="trophies" class="anchor"></span>
       <div class="section-head">
         <div>
-          <p class="mono-eyebrow">Roll of honour &middot; 2008&ndash;2026</p>
-          <h2 class="section-title">Trophy table</h2>
+          <p class="kicker">Roll of honour &middot; 2008&ndash;2026</p>
+          <h2 class="display-3">Trophy table</h2>
         </div>
         <p class="section-note">Updated through the IPL 2026 final. Defending champions: RCB (2025, 2026).</p>
       </div>
@@ -311,15 +356,14 @@
       <p class="tiny muted footnote">Deccan Chargers, now defunct, won the 2009 title (75 matches, 29 wins).</p>
     </section>
 
-    <!-- Stats centre -->
     <section class="home-sec-stats sub-section">
       <span id="stats" class="anchor"></span>
       <div class="section-head">
         <div>
-          <p class="mono-eyebrow">Official records &middot; 2026 leaders</p>
-          <h2 class="section-title">Stats centre</h2>
+          <p class="kicker">Official records &middot; 2026 leaders</p>
+          <h2 class="display-3">Stats centre</h2>
         </div>
-        <button type="button" class="mono-link" data-open-register>Browse all 344 players</button>
+        <button type="button" class="text-link" data-open-register>Browse all 344 players &rarr;</button>
       </div>
       <div class="ipl-stats-tabs" id="iplStatsTabs" role="tablist">
         <button type="button" class="ist-tab active" data-istat="allTimeRuns">All-time Orange Cap</button>
@@ -334,63 +378,104 @@
     </section>
   </main>
 
-  <!-- HOME: storefront sections -->
+  <!-- HOME · HOW IT WORKS -->
+  <section class="home section how" aria-labelledby="howTitle">
+    <span id="how" class="anchor"></span>
+    <div class="section-head">
+      <div>
+        <p class="kicker reveal">One evening, four acts</p>
+        <h2 class="display-2 reveal" id="howTitle">From gavel <em>to glory.</em></h2>
+      </div>
+      <p class="section-note reveal">Everything the real auction table does, enforced by the server on every single bid.</p>
+    </div>
+    <ol class="acts">
+      <li class="act reveal">
+        <span class="act-num">01</span>
+        <h3>The lobby</h3>
+        <p>Share a code. Friends claim franchises; AI managers take the empty chairs.</p>
+        <span class="act-tag mono">Up to 10 managers</span>
+      </li>
+      <li class="act reveal">
+        <span class="act-num">02</span>
+        <h3>The gavel</h3>
+        <p>Eight sets, a live clock and official slabs. Pass, withdraw, or go all in.</p>
+        <span class="act-tag mono">15s bid timer</span>
+      </li>
+      <li class="act reveal">
+        <span class="act-num">03</span>
+        <h3>The trade desk</h3>
+        <p>Swap players, bid cash from what&rsquo;s left of your purse, or bundle both.</p>
+        <span class="act-tag mono">Player + cash</span>
+      </li>
+      <li class="act reveal">
+        <span class="act-num">04</span>
+        <h3>The verdict</h3>
+        <p>Lock 11 + 4 impact + a captain. The scouting engine ranks every franchise.</p>
+        <span class="act-tag mono">3 leaderboards</span>
+      </li>
+    </ol>
+  </section>
+
+  <!-- HOME · FRANCHISES -->
   <section class="home section" aria-labelledby="franchisesTitle">
     <span id="franchises" class="anchor"></span>
     <div class="section-head">
-      <h2 class="section-title" id="franchisesTitle">Pick your colours</h2>
-      <p class="section-note">Ten franchises, each with a 2027 purse and retentions. Claim one in the lobby; the rest can be run by AI managers.</p>
+      <div>
+        <p class="kicker reveal">Pick your colours</p>
+        <h2 class="display-2 reveal" id="franchisesTitle">Ten chairs. <em>One trophy.</em></h2>
+      </div>
+      <p class="section-note reveal">Every franchise starts with its 2027 retentions back in the pool. Hover to light them up.</p>
     </div>
     <div id="collectionGrid" class="collection-grid"></div>
   </section>
 
+  <!-- HOME · PLAYERS -->
   <section class="home section" aria-labelledby="playersTitle">
     <span id="players" class="anchor"></span>
     <div class="section-head">
-      <h2 class="section-title" id="playersTitle">Top of the register</h2>
-      <button type="button" class="mono-link" data-open-register>View all 344</button>
+      <div>
+        <p class="kicker reveal">Top of the register</p>
+        <h2 class="display-2 reveal" id="playersTitle">The ones worth <em>fighting for.</em></h2>
+      </div>
+      <div class="carousel-btns">
+        <button type="button" id="carouselPrev" class="round-btn" aria-label="Previous players">&larr;</button>
+        <button type="button" id="carouselNext" class="round-btn" aria-label="Next players">&rarr;</button>
+      </div>
     </div>
     <div id="registerCarousel" class="carousel" tabindex="0" aria-label="Highest-rated players">
       <p class="muted">Loading players&hellip;</p>
     </div>
     <div class="carousel-foot">
       <div class="carousel-progress"><span id="carouselBar"></span></div>
-      <div class="carousel-btns">
-        <button type="button" id="carouselPrev" class="round-btn" aria-label="Previous players">&lsaquo;</button>
-        <button type="button" id="carouselNext" class="round-btn" aria-label="Next players">&rsaquo;</button>
-      </div>
+      <button type="button" class="text-link" data-open-register>View all 344 &rarr;</button>
     </div>
   </section>
 
+  <!-- HOME · RULEBOOK -->
   <section class="home section" aria-labelledby="rulebookTitle">
     <span id="rulebook" class="anchor"></span>
-    <div class="guide-card">
-      <div class="guide-copy">
-        <p class="mono-eyebrow">The rulebook</p>
-        <h2 class="guide-title" id="rulebookTitle">Every bid moves by the official slab. No exceptions.</h2>
-        <p class="muted">The server enforces the reserve guard, the overseas cap and the squad limits on every single bid, so nobody can overspend their way into a broken team.</p>
-        <button type="button" class="btn btn-primary" data-open-rules>Read the rulebook</button>
+    <div class="slab-card reveal">
+      <div class="slab-copy">
+        <p class="kicker">The rulebook</p>
+        <h2 class="display-3" id="rulebookTitle">Every bid moves by the official slab.</h2>
+        <p class="lede">The server holds back &#8377;30L for every open squad slot, caps you at eight overseas players and stops at 25. Nobody overspends their way into a broken team.</p>
+        <button type="button" class="btn btn-ghost" data-open-rules>Read the rulebook</button>
       </div>
-      <div class="slab-row">
-        <div class="slab"><span class="slab-val">+5L</span><span class="slab-lbl">Up to &#8377;1 Cr</span></div>
-        <div class="slab"><span class="slab-val">+10L</span><span class="slab-lbl">&#8377;1&ndash;2 Cr</span></div>
-        <div class="slab"><span class="slab-val">+20L</span><span class="slab-lbl">&#8377;2&ndash;5 Cr</span></div>
-        <div class="slab"><span class="slab-val">+25L</span><span class="slab-lbl">Above &#8377;5 Cr</span></div>
+      <div class="slab-chart" aria-label="Bid increments by price band">
+        <div class="slab-bar" style="--h:22%"><strong>+5L</strong><span>Up to &#8377;1 Cr</span></div>
+        <div class="slab-bar" style="--h:44%"><strong>+10L</strong><span>&#8377;1&ndash;2 Cr</span></div>
+        <div class="slab-bar" style="--h:72%"><strong>+20L</strong><span>&#8377;2&ndash;5 Cr</span></div>
+        <div class="slab-bar is-top" style="--h:96%"><strong>+25L</strong><span>Above &#8377;5 Cr</span></div>
       </div>
     </div>
   </section>
 
-  <section class="home cinema" aria-label="After the auction">
-    <div class="cinema-glow" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
-    <div class="cinema-copy">
-      <h2>The gavel is only half of it.</h2>
-      <p>Swap players on the trade desk, lock an XI with four impact subs and a captain, then let the scouting engine rank every franchise on three leaderboards.</p>
-    </div>
-  </section>
-
-  <section class="home dark-close" aria-label="Get started">
-    <p class="dc-line">Built for one long evening with friends. <span class="dc-dim">A shared code, a voice call and a purse that never quite stretches far enough.</span></p>
-    <a href="#seat" class="btn btn-square btn-invert">Start an auction</a>
+  <!-- HOME · CLOSE -->
+  <section class="home finale" aria-label="Get started">
+    <div class="floodlights" aria-hidden="true"><span></span><span></span><span></span></div>
+    <p class="kicker reveal">Your paddle is waiting</p>
+    <h2 class="finale-title reveal">Going once.<br />Going twice.</h2>
+    <a href="#seat" class="btn btn-primary btn-xl reveal">Start an auction <span class="btn-arrow" aria-hidden="true">&rarr;</span></a>
   </section>
 
   <!-- VIEW 2: FULL-WIDTH LOBBY -->
@@ -914,7 +999,10 @@
   <!-- FOOTER -->
   <footer class="site-footer">
     <div class="footer-top">
-      <span class="wordmark">iplstudio</span>
+      <div class="footer-brand">
+        <span class="wordmark"><span class="wm-dot" aria-hidden="true"></span>iplstudio</span>
+        <p class="muted">The IPL 2027 mega auction, played live with friends.</p>
+      </div>
       <nav class="footer-links" aria-label="Footer">
         <button type="button" class="link-btn" data-open-rules>Rulebook</button>
         <button type="button" class="link-btn" data-open-register>Player register</button>
@@ -922,6 +1010,7 @@
         <a class="link-btn" href="https://discord.gg/aaE8KhtkS" target="_blank" rel="noopener noreferrer">Discord</a>
       </nav>
     </div>
+    <div class="footer-giant" aria-hidden="true">iplstudio</div>
     <div class="footer-bottom">
       <span>Designed &amp; developed by <strong>T-10MPKI</strong> &middot; Made in India</span>
       <span>Fan-made simulator. Not affiliated with the IPL or the BCCI. No real money.</span>
@@ -1210,7 +1299,7 @@
   <!-- TOAST CONTAINER -->
   <div id="toastStack" class="toast-stack"></div>
 
-  <script src="/app.js?v=1.0"></script>
-  <script src="/site.js?v=1.0"></script>
+  <script src="/app.js?v=2.0"></script>
+  <script src="/site.js?v=2.0"></script>
 </body>
 </html>
